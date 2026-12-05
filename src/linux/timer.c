@@ -151,8 +151,16 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
 
 		mach_timebase_info_data_t timebase;
 		mach_timebase_info(&timebase);
-		// the timebase info is in nanoseconds
-		uint64_t mach_nsec = (src * timebase.numer) / (timebase.denom);
+		// the timebase info is in nanoseconds. src * numer overflows for a delay of a few
+		// hundred years at 125/3, which then fired at once: convert in two parts, rounding up
+		// (a timer must not fire early), and saturate
+		uint64_t whole = src / timebase.denom;
+		uint64_t rest_nsec = ((src % timebase.denom) * timebase.numer + timebase.denom - 1) / timebase.denom;
+		uint64_t mach_nsec;
+		if (whole > (UINT64_MAX - rest_nsec) / timebase.numer)
+			mach_nsec = UINT64_MAX;
+		else
+			mach_nsec = whole * timebase.numer + rest_nsec;
 		sec = mach_nsec / 1000000000;
 		nsec = mach_nsec % 1000000000;
 	}
