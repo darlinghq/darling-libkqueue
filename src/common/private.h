@@ -85,6 +85,8 @@ struct eventfd {
 #define KNFL_REGULAR_FILE    (0x02)  /* File descriptor is a regular file */
 #define KNFL_DEFER_DELETE    (0x04)  /* Defer deletion until re-enabled */
 #define KNFL_KNOTE_DELETED   (0x10)  /* The knote object is no longer valid */
+#define KNFL_LATE_EVENT      (0x20)  /* Deleted, but an event that took a message before is still to be delivered */
+#define KNFL_LATE_DELETE_ACK (0x40)  /* The deletion was reported as deferred (EINPROGRESS): the late event ends the knote */
 
 #define EVFILT_DROP 0
 #define EVFILT_DROP_POSTPROCESS (EVFILT_SYSCOUNT + 1)

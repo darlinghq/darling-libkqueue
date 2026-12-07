@@ -450,8 +450,25 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
     }
 
     if ((pending = mp_pop_event(kn)) != NULL) {
+        /*
+         * A knote whose deletion was reported as deferred (EINPROGRESS) is ended by one event flagged
+         * EV_DELETE, as in xnu: the caller reclaims its udata on seeing it, so no event may follow. If the
+         * knote kept several, the newest is the one that describes the message left in the receive buffer; as for any event
+         * dropped at deletion, the rights and memory of the older messages are not returned.
+         */
+        if (kn->kn_flags & KNFL_LATE_DELETE_ACK) {
+            struct linux_machport_event *older;
+
+            while (kn->kn_mp.pending != NULL) {
+                older = pending;
+                pending = mp_pop_event(kn);
+                free(older);
+            }
+        }
         mp_apply(dst, pending->flags, pending->fflags, pending->data, pending->ext);
         free(pending);
+        if (kn->kn_flags & KNFL_LATE_DELETE_ACK)
+            dst->flags |= EV_DISPATCH2 | EV_ONESHOT | EV_DELETE;
         return (0);
     }
 
@@ -644,6 +661,7 @@ evfilt_machport_knote_delete(struct filter *filt, struct knote *kn)
      */
     if (!forked && (kn->kn_mp.flags & MP_LISTED) && mp_drop_unconsumed_events(kn)) {
         knote_retain(kn);
+        kn->kn_flags |= KNFL_LATE_EVENT;
         mp_wake_raise(kn->kn_kq);
     } else {
         mp_unlist(kn);
