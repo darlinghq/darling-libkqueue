@@ -67,11 +67,11 @@ knote_cmp(struct knote *a, struct knote *b)
 RB_GENERATE(knt, knote, kn_entries, knote_cmp)
 
 struct knote *
-knote_new(void)
+knote_new(const struct filter *filt)
 {
 	struct knote *res;
 
-    res = calloc(1, sizeof(struct knote));
+    res = calloc(1, sizeof(*res) + filt->kf_knote_buffer_size);
 	if (res == NULL)
         return (NULL);
 

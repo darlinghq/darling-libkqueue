@@ -35,6 +35,10 @@
 
 #include "private.h"
 
+/* Match the space XNU reserves for automatic workqueue kevent data. The
+ * buffer follows the knote so it survives deferred deletion with the event. */
+enum { MACHPORT_DEFAULT_BUFFER_SIZE = 32 * 1024 };
+
 /*
  * EVFILT_MACHPORT knotes are backed by a kqueue channel (kqchan) to darlingserver,
  * which owns the port. The server tells us about events on the channel's socket.
@@ -289,8 +293,8 @@ mp_send_arm(struct knote *kn)
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
     call.shared_state = (uint64_t) (uintptr_t) &kn->kn_mp.armed;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = (uint64_t) (uintptr_t) (kn + 1);
+    call.default_buffer_size = MACHPORT_DEFAULT_BUFFER_SIZE;
 
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("machport: sending arm failed: %d (%s)", errno, strerror(errno));
@@ -382,8 +386,8 @@ mp_read(struct kevent64_s *dst, struct knote *kn)
     call.header.number = dserver_kqchan_msgnum_mach_port_read;
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = (uint64_t) (uintptr_t) (kn + 1);
+    call.default_buffer_size = MACHPORT_DEFAULT_BUFFER_SIZE;
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
         return (-1);
@@ -878,4 +882,5 @@ const struct filter evfilt_machport = {
     evfilt_machport_knote_delete,
     evfilt_machport_knote_enable,
     evfilt_machport_knote_disable,
+    .kf_knote_buffer_size = MACHPORT_DEFAULT_BUFFER_SIZE,
 };
