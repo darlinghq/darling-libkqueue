@@ -292,8 +292,8 @@ mp_send_arm(struct knote *kn)
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
     call.shared_state = (uint64_t) (uintptr_t) &kn->kn_mp.armed;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = 0;
+    call.default_buffer_size = 0;
 
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("machport: sending arm failed: %d (%s)", errno, strerror(errno));
@@ -397,8 +397,8 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
     call.header.number = stack ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
-    call.default_buffer = use_area ? data->base : (uintptr_t)&kn->kn_extra_buffer[0];
-    call.default_buffer_size = use_area ? data->remaining : sizeof(kn->kn_extra_buffer);
+    call.default_buffer = use_area ? data->base : 0;
+    call.default_buffer_size = use_area ? data->remaining : 0;
     if (call.default_buffer_size > UINT32_MAX) {
         if (stack)
             call.default_buffer += call.default_buffer_size - UINT32_MAX;
