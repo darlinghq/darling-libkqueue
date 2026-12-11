@@ -42,6 +42,8 @@ struct auxiliary_message {
 typedef mach_msg_return_t (*send_msg2_fn)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 typedef int (*kevent_qos_fn)(int, const struct qos_event *, int, struct qos_event *, int, void *, size_t *, unsigned int);
 
+enum { immediate = 1, stack_data = 8 };
+
 static void expect(int condition, const char *description)
 {
     if (!condition) {
@@ -55,10 +57,25 @@ static uint64_t message_word(uint32_t low, uint32_t high)
     return low | ((uint64_t)high << 32);
 }
 
+static int wait_for_event(kevent_qos_fn kevent_qos, int queue, struct qos_event *result,
+    void *buffer, size_t *available, unsigned int flags)
+{
+    /* A Darwin-compatible backend can publish channel readiness asynchronously. */
+    for (unsigned int attempt = 0; attempt < 100; ++attempt) {
+        int count = kevent_qos(queue, NULL, 0, result, 1, buffer, available, flags | immediate);
+        if (count != 0) {
+            return count;
+        }
+        usleep(10000);
+    }
+    return 0;
+}
+
 static void check_delivery(kevent_qos_fn kevent_qos, send_msg2_fn send_msg2, mach_port_t port,
     int descending, int has_auxiliary)
 {
-    enum { immediate = 1, stack_data = 8 };
+    fprintf(stderr, "Testing %s receive %s auxiliary data\n",
+        descending ? "descending" : "explicit", has_auxiliary ? "with" : "without");
     unsigned char output[256];
     const uint64_t vector_send = (UINT64_C(1) << 32) | (UINT64_C(1) << 34) | MACH_SEND_MSG | MACH_SEND_TIMEOUT;
     int queue = kqueue();
@@ -94,7 +111,7 @@ static void check_delivery(kevent_qos_fn kevent_qos, send_msg2_fn send_msg2, mac
 
     struct qos_event result = {0};
     if (has_auxiliary) {
-        expect(kevent_qos(queue, NULL, 0, &result, 1, NULL, NULL, immediate) == 1, "read the size-only event");
+        expect(wait_for_event(kevent_qos, queue, &result, NULL, NULL, 0) == 1, "read the size-only event");
         expect(result.fflags == MACH_RCV_TOO_LARGE && result.ext[1] == sizeof(header) &&
             result.ext[3] == sizeof(sent) && result.data == port, "report both required sizes and the receive port");
         for (size_t i = 0; i < sizeof(output); ++i) {
@@ -104,9 +121,10 @@ static void check_delivery(kevent_qos_fn kevent_qos, send_msg2_fn send_msg2, mac
 
     change.ext[0] = descending ? 0 : (uintptr_t)output;
     change.ext[1] = descending ? 0 : sizeof(output);
+    expect(kevent_qos(queue, &change, 1, NULL, 0, NULL, NULL, 0) == 0, "update the receive buffer");
     size_t available = sizeof(output);
-    expect(kevent_qos(queue, &change, 1, &result, 1, descending ? output : NULL,
-        descending ? &available : NULL, immediate | (descending ? stack_data : 0)) == 1, "receive the queued message");
+    expect(wait_for_event(kevent_qos, queue, &result, descending ? output : NULL,
+        descending ? &available : NULL, descending ? stack_data : 0) == 1, "receive the queued message");
     expect(result.fflags == MACH_MSG_SUCCESS, "deliver the message");
     expect(result.ext[1] == sizeof(header) + sizeof(mach_msg_trailer_t), "report the message and trailer size");
     expect(result.ext[3] == (has_auxiliary ? sizeof(sent) : 0), "report the auxiliary size");
