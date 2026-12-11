@@ -179,6 +179,9 @@ struct kqueue {
     RB_ENTRY(kqueue) entries;
     LIST_HEAD(knt2free, knote) kq_tofree;
     unsigned int    kq_waiters; /* threads in kevent_wait(); protected by kq_mtx */
+#ifdef DARLING
+    int             kq_close_notify; /* nonblocking eventfd for implicit note deletions */
+#endif
 };
 
 struct kqueue_vtable {
@@ -237,7 +240,7 @@ void knote_release(struct knote *);
 void knote_insert(struct filter *, struct knote *);
 int  knote_delete(struct filter *, struct knote *);
 void knote_free_all_atfork(struct filter *);
-void knote_delete_ident(struct filter *, uintptr_t);
+bool knote_delete_ident(struct filter *, uintptr_t);
 int  knote_init(void);
 int  knote_disable(struct filter *, struct knote *);
 void knote_delete_all(struct filter *);
