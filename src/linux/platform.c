@@ -270,7 +270,7 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
 #ifdef DARLING
         struct kevent_qos_s *qos = event_qos ? &event_qos[event - first_event] : NULL;
         if (qos)
-            qos->ext[2] = 0;
+            qos->ext[2] = qos->ext[3] = 0;
         if (qos && kn->kev.filter == EVFILT_MACHPORT)
             rv = linux_machport_copyout_qos(event, kn, ev, qos, data);
         else
