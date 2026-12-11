@@ -18,6 +18,7 @@
 #define  _KQUEUE_PRIVATE_H
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 // #include "config.h"
@@ -30,6 +31,10 @@
 struct kqueue;
 struct kevent64;
 struct kevent_qos_s;
+struct kevent_data_area {
+    uintptr_t next;
+    size_t remaining;
+};
 struct knote;
 struct map;
 struct eventfd;
@@ -214,7 +219,7 @@ struct kqueue_vtable {
     // Optional (may be NULL).
     int  (*kevent_wait_exit)(struct kqueue *, int, int);
     int  (*kevent_copyout_qos)(struct kqueue *, int, struct kevent64_s *, int,
-            struct kevent_qos_s *);
+            struct kevent_qos_s *, struct kevent_data_area *);
 };
 extern const struct kqueue_vtable kqops;
 
