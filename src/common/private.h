@@ -18,6 +18,7 @@
 #define  _KQUEUE_PRIVATE_H
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,8 +33,9 @@ struct kqueue;
 struct kevent64;
 struct kevent_qos_s;
 struct kevent_data_area {
-    uintptr_t next;
+    uintptr_t base;
     size_t remaining;
+    bool stack;
 };
 struct knote;
 struct map;

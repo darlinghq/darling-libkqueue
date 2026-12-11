@@ -418,9 +418,12 @@ kevent64_qos_data_impl(int kqfd, const struct kevent64_s *changelist, int nchang
     struct kevent_data_area data = {0};
 
     if (data_available != NULL) {
-        data.next = (uintptr_t)data_out;
+        data.base = (uintptr_t)data_out;
         data.remaining = *data_available;
-        if (data.remaining > UINTPTR_MAX - data.next) {
+#ifdef DARLING
+        data.stack = (flags & KEVENT_FLAG_STACK_DATA) != 0;
+#endif
+        if (data.remaining > UINTPTR_MAX - data.base) {
             errno = EFAULT;
             return (-1);
         }

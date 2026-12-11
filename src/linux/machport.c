@@ -390,22 +390,26 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
         struct kevent_data_area *data)
 {
     bool use_area = data && mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1]);
+    bool stack = use_area && data->stack;
     dserver_kqchan_call_mach_port_read_t call;
     dserver_kqchan_reply_mach_port_read_t reply;
 
-    call.header.number = dserver_kqchan_msgnum_mach_port_read;
+    call.header.number = stack ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
-    call.default_buffer = use_area ? data->next : (uintptr_t)&kn->kn_extra_buffer[0];
+    call.default_buffer = use_area ? data->base : (uintptr_t)&kn->kn_extra_buffer[0];
     call.default_buffer_size = use_area ? data->remaining : sizeof(kn->kn_extra_buffer);
-    if (call.default_buffer_size > UINT32_MAX)
+    if (call.default_buffer_size > UINT32_MAX) {
+        if (stack)
+            call.default_buffer += call.default_buffer_size - UINT32_MAX;
         call.default_buffer_size = UINT32_MAX;
+    }
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
         return (-1);
     }
 
-    if (mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_read, &reply, sizeof(reply)) < 0) {
+    if (mp_wait_reply(kn, call.header.number, &reply, sizeof(reply)) < 0) {
         dbg_puts("evfilt_machport_copyout() reading reply failed");
         return (-1);
     }
@@ -429,9 +433,15 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
 
     // A too-large result reports the required message size without using the area.
     if (use_area && reply.kev.fflags != MACH_RCV_TOO_LARGE &&
-            reply.kev.ext[0] == call.default_buffer && reply.kev.ext[1] <= call.default_buffer_size) {
-        data->next += reply.kev.ext[1];
-        data->remaining -= reply.kev.ext[1];
+            reply.kev.ext[1] <= call.default_buffer_size) {
+        uint64_t expected = call.default_buffer;
+        if (stack)
+            expected += call.default_buffer_size - reply.kev.ext[1];
+        if (reply.kev.ext[0] == expected) {
+            if (!stack)
+                data->base += reply.kev.ext[1];
+            data->remaining -= reply.kev.ext[1];
+        }
     }
 
     return (0);
