@@ -158,6 +158,7 @@ struct filter {
     RB_HEAD(knt, knote) kf_knote;
     pthread_rwlock_t    kf_knote_mtx;
     struct kqueue      *kf_kqueue;
+    size_t             kf_knote_buffer_size; /* storage immediately after each knote */
 #if defined(FILTER_PLATFORM_SPECIFIC)
     FILTER_PLATFORM_SPECIFIC;
 #endif
@@ -231,7 +232,7 @@ int kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src);
  */
 struct knote * knote_lookup(struct filter *, const struct kevent64_s *);
 //DEADWOOD: struct knote * knote_get_by_data(struct filter *filt, intptr_t);
-struct knote * knote_new(void);
+struct knote * knote_new(const struct filter *);
 #define knote_retain(kn) atomic_inc(&kn->kn_ref)
 void knote_release(struct knote *);
 void knote_insert(struct filter *, struct knote *);
