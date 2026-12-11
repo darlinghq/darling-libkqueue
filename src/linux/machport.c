@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -291,8 +292,8 @@ mp_send_arm(struct knote *kn)
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
     call.shared_state = (uint64_t) (uintptr_t) &kn->kn_mp.armed;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = 0;
+    call.default_buffer_size = 0;
 
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("machport: sending arm failed: %d (%s)", errno, strerror(errno));
@@ -344,6 +345,12 @@ mp_waiter_get(void)
  * that thread makes no other server calls until it has stopped waiting, changed the knote's `armed`
  * value, and collected the events that the server started to process for it.
  */
+static bool
+mp_uses_data_area(uint32_t fflags, uint64_t buffer_size)
+{
+    return (fflags & MACH_RCV_MSG) != 0 && buffer_size == 0;
+}
+
 static void
 mp_arm(struct knote *kn)
 {
@@ -352,10 +359,13 @@ mp_arm(struct knote *kn)
     if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn) || waiter == NULL)
         return;
 
-    if (++kn->kn_mp.arming == 0)
-        kn->kn_mp.arming = 1;
-    __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&kn->kn_mp.armed, kn->kn_mp.arming, __ATOMIC_SEQ_CST);
+    /* The receiver's remaining data area is only known at copyout. */
+    if (!mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
+        if (++kn->kn_mp.arming == 0)
+            kn->kn_mp.arming = 1;
+        __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&kn->kn_mp.armed, kn->kn_mp.arming, __ATOMIC_SEQ_CST);
+    }
     mp_check_wanted(kn);
 
     if (kn->kn_mp.flags & MP_MORE)
@@ -376,22 +386,30 @@ mp_has_work(const struct knote *kn)
 
 /* Reads the event with a round trip; used when the server did not process the knote. */
 static int
-mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos)
+mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
+        struct kevent_data_area *data)
 {
+    bool use_area = data && mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1]);
+    bool stack = use_area && data->stack;
     dserver_kqchan_call_mach_port_read_t call;
     dserver_kqchan_reply_mach_port_read_t reply;
 
-    call.header.number = dserver_kqchan_msgnum_mach_port_read;
+    call.header.number = stack ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = use_area ? data->base : 0;
+    call.default_buffer_size = use_area ? data->remaining : 0;
+    if (call.default_buffer_size > UINT32_MAX) {
+        if (stack)
+            call.default_buffer += call.default_buffer_size - UINT32_MAX;
+        call.default_buffer_size = UINT32_MAX;
+    }
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
         return (-1);
     }
 
-    if (mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_read, &reply, sizeof(reply)) < 0) {
+    if (mp_wait_reply(kn, call.header.number, &reply, sizeof(reply)) < 0) {
         dbg_puts("evfilt_machport_copyout() reading reply failed");
         return (-1);
     }
@@ -413,15 +431,25 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos)
 
     mp_apply(dst, qos, reply.kev.flags, reply.kev.fflags, reply.kev.data, reply.kev.ext);
 
-    // TODO: we need to properly support kevent_qos with regards to the data_out argument;
-    //       this is what's supposed to be passed in as the default buffer, not a buffer of our own.
+    // A too-large result reports the required message size without using the area.
+    if (use_area && reply.kev.fflags != MACH_RCV_TOO_LARGE &&
+            reply.kev.ext[1] <= call.default_buffer_size) {
+        uint64_t expected = call.default_buffer;
+        if (stack)
+            expected += call.default_buffer_size - reply.kev.ext[1];
+        if (reply.kev.ext[0] == expected) {
+            if (!stack)
+                data->base += reply.kev.ext[1];
+            data->remaining -= reply.kev.ext[1];
+        }
+    }
 
     return (0);
 }
 
 int
 linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
-        struct kevent_qos_s *qos)
+        struct kevent_qos_s *qos, struct kevent_data_area *data)
 {
     struct epoll_event * const ev = (struct epoll_event *) ptr;
     struct linux_machport_event *pending;
@@ -474,7 +502,7 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
 
     if ((kn->kn_mp.flags & MP_PENDING_READ) && !(kn->kn_flags & KNFL_KNOTE_DELETED)) {
         kn->kn_mp.flags &= ~MP_PENDING_READ;
-        return (mp_read(dst, kn, qos));
+        return (mp_read(dst, kn, qos, data));
     }
 
     dst->filter = EVFILT_DROP;
@@ -484,7 +512,7 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
 static int
 evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
 {
-    return linux_machport_copyout_qos(dst, kn, ptr, NULL);
+    return linux_machport_copyout_qos(dst, kn, ptr, NULL, NULL);
 }
 
 /* The eventfd that wakes waiters for events kept outside of the channel sockets (see mp_wake_raise()). */
@@ -575,6 +603,8 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
 {
 	dserver_kqchan_call_mach_port_modify_t call;
 	dserver_kqchan_reply_mach_port_modify_t reply = {0};
+	bool used_area = mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1]);
+	bool use_area = mp_uses_data_area(kev->fflags, kev->ext[1]);
 	int rv;
 
 	call.header.number = dserver_kqchan_msgnum_mach_port_modify;
@@ -584,33 +614,44 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
 	call.receive_buffer_size = kev->ext[1];
 	call.saved_filter_flags = kev->fflags;
 
+	/* Stop inline receives before the server starts using the new options. */
+	if (use_area && !used_area)
+		mp_disarm(kn);
+
 	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {
 		dbg_printf("evfilt_machport_knote_modify send failed: %d (%s)", errno, strerror(errno));
-		return -1;
+		goto failed;
 	}
 
 	if (mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_modify, &reply, sizeof(reply)) < 0) {
 		dbg_puts("evfilt_machport_knote_modify invalid reply");
-		return -1;
+		goto failed;
 	}
 
 	if (reply.header.code != 0) {
 		// FIXME: same as in copyout: Linux code but Darwin strerror
 		dbg_printf("evfilt_machport_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
-		return -1;
+		goto failed;
 	}
 
 	/* what the events we deliver from now on are interpreted against */
 	kn->kev.fflags = kev->fflags;
 	kn->kev.ext[0] = kev->ext[0];
 	kn->kev.ext[1] = kev->ext[1];
+	if (used_area && !use_area)
+		mp_arm(kn);
 
 	/* events received while waiting for the reply are no longer in the socket */
 	if (mp_has_work(kn) && mp_enabled(kn))
 		mp_wake_raise(kn->kn_kq);
 
-    return 0;
+	return 0;
+
+failed:
+	if (use_area && !used_area)
+		mp_arm(kn);
+	return -1;
 }
 
 static void
