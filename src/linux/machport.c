@@ -356,11 +356,11 @@ mp_arm(struct knote *kn)
 {
     struct linux_machport_waiter *waiter = LIST_FIRST(&kn->kn_kq->kq_mp_waiters);
 
-    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn) || waiter == NULL)
+    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn))
         return;
 
     /* The receiver's remaining data area is only known at copyout. */
-    if (!mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
+    if (waiter != NULL && !mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
         if (++kn->kn_mp.arming == 0)
             kn->kn_mp.arming = 1;
         __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
@@ -902,11 +902,9 @@ linux_machport_after_copyout(struct kqueue *kq)
     struct knote *kn;
     int wake = 0;
 
-    /* if other threads still wait, they look at the knotes that are still active */
-    if (LIST_EMPTY(&kq->kq_mp_waiters))
-        return;
+    /* Publish queued messages to poll/epoll even between kevent calls. */
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
-        if (kn->kn_mp.flags & MP_MORE) {
+        if ((kn->kn_mp.flags & MP_MORE) && mp_enabled(kn)) {
             mp_arm(kn);
             wake |= mp_has_work(kn);
         }
