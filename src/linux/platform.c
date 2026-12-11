@@ -17,6 +17,7 @@
 # define _GNU_SOURCE
 # include <fcntl.h>
 # include <poll.h>
+#include <stdbool.h>
 #include <pthread.h>
 #include "../common/private.h"
 
@@ -47,7 +48,8 @@ const struct kqueue_vtable kqops = {
     linux_eventfd_descriptor,
     linux_kqueue_atfork,
     linux_machport_wait_enter,
-    linux_machport_wait_exit
+    linux_machport_wait_exit,
+    linux_kevent_copyout_qos,
 };
 
 static void tls_setup(void)
@@ -229,14 +231,17 @@ restart:
 }
 
 int
-linux_kevent_copyout(struct kqueue *kq, int nready,
-        struct kevent64_s *eventlist, int nevents UNUSED)
+linux_kevent_copyout_qos(struct kqueue *kq, int nready,
+        struct kevent64_s *eventlist, int nevents UNUSED, struct kevent_qos_s *event_qos)
 {
     struct epoll_event *ev;
     struct filter *filt;
     struct knote *kn;
     int i, nret, rv;
     struct kevent64_s* event;
+#ifdef DARLING
+    struct kevent64_s *first_event = eventlist;
+#endif
 
     nret = nready;
     for (i = 0; i < nready; i++) {
@@ -271,9 +276,15 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
         /* If an empty kevent structure is returned, the event is discarded. */
         /* TODO: add these semantics to windows + solaris platform.c */
 
+        bool delivered = event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS;
+#ifdef DARLING
+        if (delivered && event_qos)
+            event_qos[event - first_event].qos = kn->kev.qos;
+#endif
+
         if (kn->kn_flags & KNFL_KNOTE_DELETED) {
             /* the last event of a deleted knote; there is nothing to disable or delete */
-            if (event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS)
+            if (delivered)
                 eventlist++;
             else
                 nret--;
@@ -281,7 +292,7 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
             continue;
         }
 
-        if (fastpath(event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS)) {
+        if (fastpath(delivered)) {
             eventlist++;
         } else {
             dbg_puts("spurious wakeup, discarding event");
@@ -310,6 +321,13 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
     linux_machport_after_copyout(kq);
 
     return (nret);
+}
+
+int
+linux_kevent_copyout(struct kqueue *kq, int nready,
+        struct kevent64_s *eventlist, int nevents)
+{
+    return linux_kevent_copyout_qos(kq, nready, eventlist, nevents, NULL);
 }
 
 int

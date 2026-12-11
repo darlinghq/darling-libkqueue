@@ -29,6 +29,7 @@
 
 struct kqueue;
 struct kevent64;
+struct kevent_qos_s;
 struct knote;
 struct map;
 struct eventfd;
@@ -212,6 +213,8 @@ struct kqueue_vtable {
     // ready events to copy out (it may add events that are ready without a wait result).
     // Optional (may be NULL).
     int  (*kevent_wait_exit)(struct kqueue *, int, int);
+    int  (*kevent_copyout_qos)(struct kqueue *, int, struct kevent64_s *, int,
+            struct kevent_qos_s *);
 };
 extern const struct kqueue_vtable kqops;
 

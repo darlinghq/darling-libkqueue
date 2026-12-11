@@ -122,6 +122,8 @@ void    linux_kqueue_atfork(struct kqueue *);
 
 int     linux_kevent_wait(struct kqueue *, int, const struct timespec *);
 int     linux_kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);
+int     linux_kevent_copyout_qos(struct kqueue *, int, struct kevent64_s *, int,
+                                struct kevent_qos_s *);
 struct epoll_event *linux_kevent_epevt(void);
 
 int     linux_knote_copyout(struct kevent64_s *, struct knote *);
