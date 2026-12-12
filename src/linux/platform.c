@@ -266,6 +266,14 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
             continue;
         }
         filt = &kq->kq_filt[~(kn->kev.filter)];
+#ifdef DARLING
+        struct kevent_qos_s *qos = event_qos ? &event_qos[event - first_event] : NULL;
+        if (qos)
+            qos->ext[2] = 0;
+        if (qos && kn->kev.filter == EVFILT_MACHPORT)
+            rv = linux_machport_copyout_qos(event, kn, ev, qos);
+        else
+#endif
         rv = filt->kf_copyout(event, kn, ev);
         if (slowpath(rv < 0)) {
             dbg_puts("knote_copyout failed");
@@ -278,8 +286,8 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
 
         bool delivered = event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS;
 #ifdef DARLING
-        if (delivered && event_qos)
-            event_qos[event - first_event].qos = kn->kev.qos;
+        if (delivered && qos)
+            qos->qos = kn->kev.qos;
 #endif
 
         if (kn->kn_flags & KNFL_KNOTE_DELETED) {

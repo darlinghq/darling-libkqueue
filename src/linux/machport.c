@@ -71,7 +71,7 @@ struct linux_machport_event {
     uint16_t flags;
     uint32_t fflags;
     int64_t data;
-    uint64_t ext[2];
+    uint64_t ext[3];
     int consumed; /* the event took a message off the port */
 };
 
@@ -112,7 +112,7 @@ mp_event_consumed(const struct knote *kn, uint32_t fflags)
 }
 
 static void
-mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[2])
+mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[3])
 {
     struct linux_machport_event *ev = malloc(sizeof(*ev));
 
@@ -125,8 +125,7 @@ mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, c
     ev->flags = flags;
     ev->fflags = fflags;
     ev->data = data;
-    ev->ext[0] = ext[0];
-    ev->ext[1] = ext[1];
+    memcpy(ev->ext, ext, sizeof(ev->ext));
     ev->consumed = mp_event_consumed(kn, fflags);
 
     *kn->kn_mp.pending_tail = ev;
@@ -165,7 +164,8 @@ mp_drop_unconsumed_events(struct knote *kn)
 }
 
 static void
-mp_apply(struct kevent64_s *dst, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[2])
+mp_apply(struct kevent64_s *dst, struct kevent_qos_s *qos, uint16_t flags,
+        uint32_t fflags, int64_t data, const uint64_t ext[3])
 {
     if (flags != 0)
         dst->flags = flags;
@@ -173,6 +173,8 @@ mp_apply(struct kevent64_s *dst, uint16_t flags, uint32_t fflags, int64_t data, 
     dst->ext[0] = ext[0];
     dst->ext[1] = ext[1];
     dst->fflags = fflags;
+    if (qos && fflags == MACH_MSG_SUCCESS)
+        qos->ext[2] = ext[2];
 }
 
 /* Makes the waiting threads look at the knotes that have events outside of their sockets. */
@@ -208,8 +210,8 @@ mp_handle_server_message(struct knote *kn, const union mp_message *msg, ssize_t 
                     kn->kn_mp.flags |= MP_PENDING_READ;
                     break;
                 case dserver_kqchan_mach_port_event_processed: {
-                    uint64_t ext[2] = { msg->event.kev.ext[0], msg->event.kev.ext[1] };
-                    mp_push_event(kn, msg->event.kev.flags, msg->event.kev.fflags, msg->event.kev.data, ext);
+                    mp_push_event(kn, msg->event.kev.flags, msg->event.kev.fflags,
+                        msg->event.kev.data, msg->event.kev.ext);
                     if (msg->event.flags & DSERVER_KQCHAN_MACH_PORT_MORE)
                         kn->kn_mp.flags |= MP_MORE;
                 } break;
@@ -374,7 +376,7 @@ mp_has_work(const struct knote *kn)
 
 /* Reads the event with a round trip; used when the server did not process the knote. */
 static int
-mp_read(struct kevent64_s *dst, struct knote *kn)
+mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos)
 {
     dserver_kqchan_call_mach_port_read_t call;
     dserver_kqchan_reply_mach_port_read_t reply;
@@ -409,10 +411,7 @@ mp_read(struct kevent64_s *dst, struct knote *kn)
         return (-1);
     }
 
-    {
-        uint64_t ext[2] = { reply.kev.ext[0], reply.kev.ext[1] };
-        mp_apply(dst, reply.kev.flags, reply.kev.fflags, reply.kev.data, ext);
-    }
+    mp_apply(dst, qos, reply.kev.flags, reply.kev.fflags, reply.kev.data, reply.kev.ext);
 
     // TODO: we need to properly support kevent_qos with regards to the data_out argument;
     //       this is what's supposed to be passed in as the default buffer, not a buffer of our own.
@@ -421,7 +420,8 @@ mp_read(struct kevent64_s *dst, struct knote *kn)
 }
 
 int
-evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
+linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
+        struct kevent_qos_s *qos)
 {
     struct epoll_event * const ev = (struct epoll_event *) ptr;
     struct linux_machport_event *pending;
@@ -465,7 +465,7 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
                 free(older);
             }
         }
-        mp_apply(dst, pending->flags, pending->fflags, pending->data, pending->ext);
+        mp_apply(dst, qos, pending->flags, pending->fflags, pending->data, pending->ext);
         free(pending);
         if (kn->kn_flags & KNFL_LATE_DELETE_ACK)
             dst->flags |= EV_DISPATCH2 | EV_ONESHOT | EV_DELETE;
@@ -474,11 +474,17 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
 
     if ((kn->kn_mp.flags & MP_PENDING_READ) && !(kn->kn_flags & KNFL_KNOTE_DELETED)) {
         kn->kn_mp.flags &= ~MP_PENDING_READ;
-        return (mp_read(dst, kn));
+        return (mp_read(dst, kn, qos));
     }
 
     dst->filter = EVFILT_DROP;
     return (0);
+}
+
+static int
+evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
+{
+    return linux_machport_copyout_qos(dst, kn, ptr, NULL);
 }
 
 /* The eventfd that wakes waiters for events kept outside of the channel sockets (see mp_wake_raise()). */
