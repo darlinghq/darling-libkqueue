@@ -72,7 +72,7 @@ struct linux_machport_event {
     uint16_t flags;
     uint32_t fflags;
     int64_t data;
-    uint64_t ext[3];
+    uint64_t ext[4];
     int consumed; /* the event took a message off the port */
 };
 
@@ -113,7 +113,7 @@ mp_event_consumed(const struct knote *kn, uint32_t fflags)
 }
 
 static void
-mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[3])
+mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[4])
 {
     struct linux_machport_event *ev = malloc(sizeof(*ev));
 
@@ -166,7 +166,7 @@ mp_drop_unconsumed_events(struct knote *kn)
 
 static void
 mp_apply(struct kevent64_s *dst, struct kevent_qos_s *qos, uint16_t flags,
-        uint32_t fflags, int64_t data, const uint64_t ext[3])
+        uint32_t fflags, int64_t data, const uint64_t ext[4])
 {
     if (flags != 0)
         dst->flags = flags;
@@ -174,8 +174,11 @@ mp_apply(struct kevent64_s *dst, struct kevent_qos_s *qos, uint16_t flags,
     dst->ext[0] = ext[0];
     dst->ext[1] = ext[1];
     dst->fflags = fflags;
-    if (qos && fflags == MACH_MSG_SUCCESS)
-        qos->ext[2] = ext[2];
+    if (qos) {
+        if (fflags == MACH_MSG_SUCCESS)
+            qos->ext[2] = ext[2];
+        qos->ext[3] = ext[3];
+    }
 }
 
 /* Makes the waiting threads look at the knotes that have events outside of their sockets. */
@@ -356,11 +359,11 @@ mp_arm(struct knote *kn)
 {
     struct linux_machport_waiter *waiter = LIST_FIRST(&kn->kn_kq->kq_mp_waiters);
 
-    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn) || waiter == NULL)
+    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn))
         return;
 
     /* The receiver's remaining data area is only known at copyout. */
-    if (!mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
+    if (waiter != NULL && !mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
         if (++kn->kn_mp.arming == 0)
             kn->kn_mp.arming = 1;
         __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
@@ -431,16 +434,18 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
 
     mp_apply(dst, qos, reply.kev.flags, reply.kev.fflags, reply.kev.data, reply.kev.ext);
 
-    // A too-large result reports the required message size without using the area.
+    // A too-large result reports the required sizes without using the area.
     if (use_area && reply.kev.fflags != MACH_RCV_TOO_LARGE &&
-            reply.kev.ext[1] <= call.default_buffer_size) {
+            reply.kev.ext[1] <= call.default_buffer_size &&
+            reply.kev.ext[3] <= call.default_buffer_size - reply.kev.ext[1]) {
+        uint64_t used = reply.kev.ext[1] + reply.kev.ext[3];
         uint64_t expected = call.default_buffer;
         if (stack)
-            expected += call.default_buffer_size - reply.kev.ext[1];
+            expected += call.default_buffer_size - used;
         if (reply.kev.ext[0] == expected) {
             if (!stack)
-                data->base += reply.kev.ext[1];
-            data->remaining -= reply.kev.ext[1];
+                data->base += used;
+            data->remaining -= used;
         }
     }
 
@@ -902,11 +907,9 @@ linux_machport_after_copyout(struct kqueue *kq)
     struct knote *kn;
     int wake = 0;
 
-    /* if other threads still wait, they look at the knotes that are still active */
-    if (LIST_EMPTY(&kq->kq_mp_waiters))
-        return;
+    /* Publish queued messages to poll/epoll even between kevent calls. */
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
-        if (kn->kn_mp.flags & MP_MORE) {
+        if ((kn->kn_mp.flags & MP_MORE) && mp_enabled(kn)) {
             mp_arm(kn);
             wake |= mp_has_work(kn);
         }
