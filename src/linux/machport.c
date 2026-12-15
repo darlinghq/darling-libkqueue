@@ -944,6 +944,26 @@ linux_machport_deliverable(struct knote *kn)
         && (kn->kn_mp.flags & MP_LISTED) && kn->kn_mp.pending != NULL;
 }
 
+/*
+ * x86Sim (x86sim#375): the last event of a deleted knote carries its message in the knote's receive buffer (ext[0]),
+ * but the knote, and the buffer with it, was freed at the end of the kevent call that copied the event out. Whoever
+ * got the event read the message later (a workloop thread, kevent_qos.c): chronod crashed reading a header from a
+ * buffer libmalloc had unmapped. On XNU the message is in the receiving thread's own data area. Such buffers are kept
+ * here until MP_RETIRED later ones have come; the receiver is long done with the message by then.
+ */
+#define MP_RETIRED 64
+static void *mp_retired[MP_RETIRED];
+static unsigned int mp_retired_next;
+
+static void
+mp_retire_buffer(struct knote *kn)
+{
+    unsigned int i = __atomic_fetch_add(&mp_retired_next, 1, __ATOMIC_RELAXED) % MP_RETIRED;
+
+    free(__atomic_exchange_n(&mp_retired[i], kn->kn_extra_buffer, __ATOMIC_ACQ_REL));
+    kn->kn_extra_buffer = NULL;
+}
+
 void
 linux_machport_delivered(struct knote *kn)
 {
@@ -954,6 +974,7 @@ linux_machport_delivered(struct knote *kn)
         return;
     }
     mp_unlist(kn);
+    mp_retire_buffer(kn);
     knote_release(kn);
 }
 
