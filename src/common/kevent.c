@@ -132,7 +132,7 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
     dbg_printf("knote_lookup: ident %d == %p", (int)src->ident, kn);
     if (kn == NULL) {
         if (src->flags & EV_ADD) {
-            if ((kn = knote_new()) == NULL) {
+            if ((kn = knote_new(filt)) == NULL) {
                 errno = ENOENT;
                 return (-1);
             }
