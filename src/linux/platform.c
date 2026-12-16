@@ -232,7 +232,8 @@ restart:
 
 int
 linux_kevent_copyout_qos(struct kqueue *kq, int nready,
-        struct kevent64_s *eventlist, int nevents UNUSED, struct kevent_qos_s *event_qos)
+        struct kevent64_s *eventlist, int nevents UNUSED, struct kevent_qos_s *event_qos,
+        struct kevent_data_area *data)
 {
     struct epoll_event *ev;
     struct filter *filt;
@@ -271,7 +272,7 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
         if (qos)
             qos->ext[2] = 0;
         if (qos && kn->kev.filter == EVFILT_MACHPORT)
-            rv = linux_machport_copyout_qos(event, kn, ev, qos);
+            rv = linux_machport_copyout_qos(event, kn, ev, qos, data);
         else
 #endif
         rv = filt->kf_copyout(event, kn, ev);
@@ -335,7 +336,7 @@ int
 linux_kevent_copyout(struct kqueue *kq, int nready,
         struct kevent64_s *eventlist, int nevents)
 {
-    return linux_kevent_copyout_qos(kq, nready, eventlist, nevents, NULL);
+    return linux_kevent_copyout_qos(kq, nready, eventlist, nevents, NULL, NULL);
 }
 
 int
