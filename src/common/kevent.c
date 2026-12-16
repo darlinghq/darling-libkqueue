@@ -299,7 +299,7 @@ err_path:
 #ifdef DARLING
             if (event_qos) {
                 event_qos[nret].qos = qos;
-                event_qos[nret].ext[2] = 0;
+                event_qos[nret].ext[2] = event_qos[nret].ext[3] = 0;
             }
 #endif
             nevents--;
@@ -406,6 +406,7 @@ extern pthread_mutex_t kq_mtx;
 
 /* Older backends only write the note priority into the QoS array. */
 const int VISIBLE kevent64_qos_returns_message_priority = 1;
+const int VISIBLE kevent64_qos_returns_mach_auxiliary = 1;
 
 int VISIBLE
 kevent64_qos_data_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
