@@ -32,15 +32,15 @@ knote_init(void)
 
 /*
  * EV_UDATA_SPECIFIC asks for a separate registration per udata value.
- * This is supported for EVFILT_READ and EVFILT_WRITE, where every knote
- * already owns its own duplicate of the descriptor in epoll, and for
- * EVFILT_MEMORYSTATUS, whose knotes own nothing.
+ * Read and write knotes have their own descriptor duplicates, Mach port
+ * knotes have their own receive channels, and memorystatus knotes need
+ * no per-registration backend resource.
  */
 static int
 knote_udata_specific(const struct knote *kn)
 {
     return ((kn->kev.filter == EVFILT_READ || kn->kev.filter == EVFILT_WRITE
-            || kn->kev.filter == EVFILT_MEMORYSTATUS)
+            || kn->kev.filter == EVFILT_MACHPORT || kn->kev.filter == EVFILT_MEMORYSTATUS)
             && (kn->kev.flags & EV_UDATA_SPECIFIC));
 }
 
@@ -67,11 +67,11 @@ knote_cmp(struct knote *a, struct knote *b)
 RB_GENERATE(knt, knote, kn_entries, knote_cmp)
 
 struct knote *
-knote_new(void)
+knote_new(const struct filter *filt)
 {
 	struct knote *res;
 
-    res = calloc(1, sizeof(struct knote));
+    res = calloc(1, sizeof(*res) + filt->kf_knote_buffer_size);
 	if (res == NULL)
         return (NULL);
 

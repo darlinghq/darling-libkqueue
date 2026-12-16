@@ -36,6 +36,10 @@
 
 #include "private.h"
 
+/* Match the space XNU reserves for automatic workqueue kevent data. The
+ * buffer follows the knote so it survives deferred deletion with the event. */
+enum { MACHPORT_DEFAULT_BUFFER_SIZE = 32 * 1024 };
+
 /*
  * EVFILT_MACHPORT knotes are backed by a kqueue channel (kqchan) to darlingserver,
  * which owns the port. The server tells us about events on the channel's socket.
@@ -925,4 +929,5 @@ const struct filter evfilt_machport = {
     evfilt_machport_knote_delete,
     evfilt_machport_knote_enable,
     evfilt_machport_knote_disable,
+    .kf_knote_buffer_size = MACHPORT_DEFAULT_BUFFER_SIZE,
 };
