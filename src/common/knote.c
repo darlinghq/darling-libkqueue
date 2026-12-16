@@ -203,11 +203,12 @@ knote_lookup(struct filter *filt, const struct kevent64_s *kev)
 }
 
 /* Delete every registration of ident in this filter, whatever its udata */
-void
+bool
 knote_delete_ident(struct filter *filt, uintptr_t ident)
 {
     struct knote query;
     struct knote *kn;
+    bool removed = false;
 
     memset(&query, 0, sizeof(query));
     query.kev.ident = ident;
@@ -224,7 +225,9 @@ knote_delete_ident(struct filter *filt, uintptr_t ident)
             break;
         if (knote_delete(filt, kn) < 0)
             break;
+        removed = true;
     }
+    return removed;
 }
     
 #if DEADWOOD

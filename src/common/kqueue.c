@@ -173,6 +173,47 @@ kqueue_close(int kqfd)
 	return result;
 }
 
+#ifdef DARLING
+bool VISIBLE
+kqueue_has_notes(int kqfd)
+{
+    bool has_notes = false;
+
+    pthread_mutex_lock(&kq_mtx);
+    struct kqueue *kq = kqmap != NULL ? kqueue_lookup(kqfd) : NULL;
+    if (kq != NULL)
+        kqueue_addref(kq);
+    pthread_mutex_unlock(&kq_mtx);
+    if (kq == NULL)
+        return false;
+
+    kqueue_lock(kq);
+    for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
+        if (!RB_EMPTY(&kq->kq_filt[i].kf_knote)) {
+            has_notes = true;
+            break;
+        }
+    }
+    kqueue_unlock(kq);
+
+    pthread_mutex_lock(&kq_mtx);
+    kqueue_delref(kq);
+    pthread_mutex_unlock(&kq_mtx);
+    return has_notes;
+}
+
+bool VISIBLE
+kqueue_set_close_notify(int kqfd, int eventfd)
+{
+    pthread_mutex_lock(&kq_mtx);
+    struct kqueue *kq = kqmap != NULL ? kqueue_lookup(kqfd) : NULL;
+    if (kq != NULL)
+        __atomic_store_n(&kq->kq_close_notify, eventfd, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&kq_mtx);
+    return kq != NULL;
+}
+#endif
+
 struct kqueue_close_context {
 	// optimization to avoid allocations in most cases
 	struct kqueue* kqs_to_check_buffer[32];
@@ -244,14 +285,23 @@ kqueue_closed_fd(int fd)
 		struct kqueue* kq = context.kqs_to_check[i];
 
 		struct filter* filt;
+		bool removed = false;
 
 		kqueue_lock(kq);
 		// drop every registration of the fd, including udata-specific ones
 		if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
-			knote_delete_ident(filt, fd);
+			removed |= knote_delete_ident(filt, fd);
 		if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
-			knote_delete_ident(filt, fd);
+			removed |= knote_delete_ident(filt, fd);
 		kqueue_unlock(kq);
+
+#ifdef DARLING
+		int notify = __atomic_load_n(&kq->kq_close_notify, __ATOMIC_RELAXED);
+		if (removed && notify >= 0)
+			eventfd_write(notify, 1);
+#else
+		(void)removed;
+#endif
 	}
 
 	// now release the references we added
@@ -383,6 +433,9 @@ kqueue_impl(void)
         return (-1);
 
     kq->kq_ref = 1;
+#ifdef DARLING
+    kq->kq_close_notify = -1;
+#endif
 	tracing_mutex_init(&kq->kq_mtx, NULL);
     LIST_INIT(&kq->kq_tofree);
 
