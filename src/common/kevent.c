@@ -295,7 +295,9 @@ err_path:
             if (eventlist != src)
                 memcpy(eventlist, src, sizeof(*src));
             eventlist->data = status;
-            eventlist->flags = EV_ERROR;
+            /* Preserve the operation in its receipt so callers can tell
+             * which change failed. System flags are supplied by kqueue. */
+            eventlist->flags = (eventlist->flags & ~EV_SYSFLAGS) | EV_ERROR;
 #ifdef DARLING
             if (event_qos) {
                 event_qos[nret].qos = qos;
