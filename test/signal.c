@@ -113,6 +113,17 @@ test_kevent_signal_oneshot(struct test_context *ctx)
     if (kill(getpid(), SIGUSR1) < 0)
         die("kill");
     test_no_kevents(ctx->kqfd);
+
+#ifdef EV_RECEIPT
+    /* A late cleanup should still be identified as a delete receipt. */
+    EV_SET(&kev, SIGUSR1, EVFILT_SIGNAL, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
+    if (kevent(ctx->kqfd, &kev, 1, &ret, 1, NULL) != 1 ||
+            ret.ident != SIGUSR1 || ret.filter != EVFILT_SIGNAL ||
+            ret.data != ENOENT ||
+            (ret.flags & (EV_DELETE | EV_RECEIPT | EV_ERROR)) !=
+            (EV_DELETE | EV_RECEIPT | EV_ERROR))
+        die("late one-shot signal delete receipt");
+#endif
 }
 
 void
