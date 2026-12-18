@@ -139,11 +139,11 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
      * the resource was never delivered. An eventfd stands in for the file: always writable (EPOLLOUT), as
      * read.c's surrogate is always readable; write_space_avail() reports 1 byte of space for it. */
     if (kn->kn_flags & KNFL_REGULAR_FILE)
-        kn->kdata.kn_dupfd = eventfd(0, EFD_CLOEXEC);
+        kn->kdata.kn_dupfd = kq_internal_fd(eventfd(0, EFD_CLOEXEC));
     else
 #endif
     /* Duplicate the fd to workaround epoll's poor design */
-	kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
+	kn->kdata.kn_dupfd = kq_internal_fd(_dup_4libkqueue(kn->kev.ident));
 
 	if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
 		dbg_printf("epoll_ctl(2): %s", strerror(errno));

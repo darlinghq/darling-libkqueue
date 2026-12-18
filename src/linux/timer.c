@@ -274,7 +274,7 @@ static int timer_arm(struct filter *filt, struct knote *kn)
 
 	if (kn->data.pfd >= 0 && (kn->kn_flags & KNFL_TIMER_CLOCKS) != clock_flags) {
 		struct epoll_event ev;
-		int tfd = timerfd_create(timer_linux_clock(clock_flags), TFD_NONBLOCK);
+		int tfd = kq_internal_fd(timerfd_create(timer_linux_clock(clock_flags), TFD_NONBLOCK));
 
 		if (tfd < 0) {
 			dbg_printf("timerfd_create(2): %s", strerror(errno));
@@ -342,7 +342,7 @@ evfilt_timer_knote_create(struct filter *filt, struct knote *kn)
     kn->kev.flags |= EV_CLEAR;
 
     int clock_flags = timer_clock_flags(kn->kev.fflags);
-    tfd = timerfd_create(timer_linux_clock(clock_flags), TFD_NONBLOCK);
+    tfd = kq_internal_fd(timerfd_create(timer_linux_clock(clock_flags), TFD_NONBLOCK));
     if (tfd < 0) {
         dbg_printf("timerfd_create(2): %s", strerror(errno));
         return (-1);

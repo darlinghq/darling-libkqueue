@@ -133,7 +133,7 @@ linux_evfilt_user_knote_create(struct filter *filt, struct knote *kn)
     int evfd;
 
     /* Create an eventfd; copyout must never block on it */
-    evfd = eventfd(0, EFD_NONBLOCK);
+    evfd = kq_internal_fd(eventfd(0, EFD_NONBLOCK));
     if (evfd < 0) {
         dbg_perror("eventfd");
         goto errout;

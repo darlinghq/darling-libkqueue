@@ -153,7 +153,7 @@ add_watch(struct filter *filt, struct knote *kn)
         mask = IN_ATTRIB; /* inotify rejects an empty mask; its events are dropped */
 
     /* Create an inotify descriptor */
-    ifd = inotify_init1(IN_NONBLOCK);
+    ifd = kq_internal_fd(inotify_init1(IN_NONBLOCK));
     if (ifd < 0) {
         dbg_perror("inotify_init1(2)");
         return (-1);

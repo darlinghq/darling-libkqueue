@@ -406,8 +406,8 @@ void kqueue_delref(struct kqueue *kq)
 	}
 }
 
-int VISIBLE
-kqueue_impl(void)
+static int
+kqueue_create(int internal)
 {
 	struct kqueue *kq;
     struct kqueue *tmp;
@@ -435,6 +435,9 @@ kqueue_impl(void)
     kq->kq_ref = 1;
 #ifdef DARLING
     kq->kq_close_notify = -1;
+    kq->kq_internal = internal;
+#else
+    (void) internal;
 #endif
 	tracing_mutex_init(&kq->kq_mtx, NULL);
     LIST_INIT(&kq->kq_tofree);
@@ -463,6 +466,24 @@ kqueue_impl(void)
 
     return (kq->kq_id);
 }
+
+int VISIBLE
+kqueue_impl(void)
+{
+    return (kqueue_create(0));
+}
+
+#ifdef DARLING
+/*
+ * A kqueue for the system's own use (libdispatch's manager): on macOS that one is not a file descriptor, so its
+ * descriptor lives in the internal range and leaves the numbers a program counts on free.
+ */
+int VISIBLE
+__darling_kqueue_internal(void)
+{
+    return (kqueue_create(1));
+}
+#endif
 
 static FILE* debug_file_actual_file = NULL;
 static pthread_once_t debug_file_once_token = PTHREAD_ONCE_INIT;
