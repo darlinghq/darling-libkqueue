@@ -89,7 +89,7 @@ evfilt_read_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
             int inofd;
             char path[PATH_MAX];
 
-            inofd = inotify_init();
+            inofd = kq_internal_fd(inotify_init());
             if (inofd < 0) {
                 dbg_perror("inotify_init(2)");
                 (void) __close_for_kqueue(inofd);
@@ -180,7 +180,7 @@ evfilt_read_knote_create(struct filter *filt, struct knote *kn)
     if (kn->kn_flags & KNFL_REGULAR_FILE) {
         int evfd;
 
-        evfd = eventfd(0, EFD_CLOEXEC);
+        evfd = kq_internal_fd(eventfd(0, EFD_CLOEXEC));
         if (evfd < 0) {
             dbg_perror("eventfd(2)");
             return (-1);
@@ -200,7 +200,7 @@ evfilt_read_knote_create(struct filter *filt, struct knote *kn)
         return (0);
     }
     else {
-        kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
+        kn->kdata.kn_dupfd = kq_internal_fd(_dup_4libkqueue(kn->kev.ident));
         fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
             dbg_printf("epoll_ctl(2): %s", strerror(errno));

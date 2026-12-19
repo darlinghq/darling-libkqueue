@@ -534,7 +534,7 @@ mp_wake_init(struct kqueue *kq)
     if (kq->kq_mp_wakefd >= 0)
         return (0);
 
-    fd = eventfd(0, 0);
+    fd = kq_internal_fd(eventfd(0, 0));
     if (fd < 0) {
         dbg_perror("eventfd");
         return (-1);
@@ -585,6 +585,7 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
 
 	dbg_printf("evfilt_machport_open: listening to FD %d for events %d", kn->kdata.kn_dupfd, ev.events);
 
+    kn->kdata.kn_dupfd = kq_internal_fd(kn->kdata.kn_dupfd);
     fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
 
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {

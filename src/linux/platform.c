@@ -65,6 +65,11 @@ linux_kqueue_init(struct kqueue *kq)
         dbg_perror("epoll_create(2)");
         return (-1);
     }
+#ifdef DARLING
+    /* a kqueue of the system's own (libdispatch's): the descriptor is not one a program has on macOS */
+    if (kq->kq_internal)
+        kq->kq_id = kq_internal_fd(kq->kq_id);
+#endif
 
     LIST_INIT(&kq->kq_machports);
     LIST_INIT(&kq->kq_mp_waiters);
@@ -344,7 +349,7 @@ linux_eventfd_init(struct eventfd *e)
 {
     int evfd;
 
-    evfd = eventfd(0, 0);
+    evfd = kq_internal_fd(eventfd(0, 0));
     if (evfd < 0) {
         dbg_perror("eventfd");
         return (-1);

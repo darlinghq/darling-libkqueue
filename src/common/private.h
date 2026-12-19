@@ -176,6 +176,9 @@ struct filter {
 
 struct kqueue {
     int             kq_id;
+#ifdef DARLING
+    int             kq_internal; /* created by __darling_kqueue_internal */
+#endif
     struct filter   kq_filt[EVFILT_SYSCOUNT];
     fd_set          kq_fds, kq_rfds; 
     int             kq_nfds;
@@ -294,5 +297,9 @@ int  posix_evfilt_user_knote_enable(struct filter *, struct knote *);
 int  posix_evfilt_user_knote_disable(struct filter *, struct knote *);
 
 */
+
+#ifdef DARLING
+# include "../darling/kq_fd.h"
+#endif
 
 #endif  /* ! _KQUEUE_PRIVATE_H */

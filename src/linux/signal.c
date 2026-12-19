@@ -86,7 +86,7 @@ sigeventfd_create(int epfd, void *ptr, int signum)
     int evfd;
     int rv;
 
-    evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    evfd = kq_internal_fd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if (evfd < 0) {
         dbg_perror("eventfd(2)");
         return (-1);
@@ -167,12 +167,12 @@ signalfd_create(int epfd, void *ptr, int signum)
     /* Create a signalfd */
     sigemptyset(&sigmask);
     sigaddset(&sigmask, signum);
-    sigfd = signalfd(-1, &sigmask, flags);
+    sigfd = kq_internal_fd(signalfd(-1, &sigmask, flags));
 
     /* WORKAROUND: Flags are broken on kernels older than Linux 2.6.27 */
     if (sigfd < 0 && errno == EINVAL && flags != 0) {
         flags = 0;
-        sigfd = signalfd(-1, &sigmask, flags);
+        sigfd = kq_internal_fd(signalfd(-1, &sigmask, flags));
     }
     if (sigfd < 0) {
         dbg_perror("signalfd(2)");
