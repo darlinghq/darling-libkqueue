@@ -149,9 +149,12 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
             // but at the moment it just confuses clients
             kn->kev.flags &= ~EV_VANISHED;
 
+            errno = 0;
             if (filt->kn_create(filt, kn) < 0) {
+                // keep the filter's own reason (a process that does not exist is ESRCH, which callers expect)
+                int create_errno = errno != 0 ? errno : EBADF;
                 knote_release(kn);
-                errno = EBADF;
+                errno = create_errno;
                 return (-1);
             } 
             knote_insert(filt, kn);
