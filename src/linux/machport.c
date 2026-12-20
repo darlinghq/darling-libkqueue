@@ -373,8 +373,9 @@ mp_quiesce(struct knote *kn)
 }
 
 /*
- * Whether an event that has not been returned yet has its message in the knote's receive buffer: the next message
- * the server receives for the knote would go there too.
+ * Whether an event that has not been returned yet took a message: its message is in the buffer the server receives
+ * the knote's messages into (the knote's own one, or the one the caller registered in ext[0] / ext[1]), and the next
+ * message would go there too.
  */
 static int
 mp_buffer_busy(const struct knote *kn)
@@ -382,7 +383,7 @@ mp_buffer_busy(const struct knote *kn)
     const struct linux_machport_event *ev;
 
     for (ev = kn->kn_mp.pending; ev != NULL; ev = ev->next) {
-        if (ev->consumed && ev->ext[0] == (uint64_t) (uintptr_t) kn->kn_mp.buffer)
+        if (ev->consumed)
             return (1);
     }
     return (0);
@@ -400,14 +401,14 @@ mp_arm(struct knote *kn)
     if (waiter != NULL && !mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
         /*
          * x86Sim (x86sim#765): a new `armed` value lets the server receive the knote's next message into the
-         * knote's buffer at once. An event it processed under the current value may not be collected or returned
-         * yet (a thread that stops waiting arms the knote for the others before it copies its event out; a thread
-         * that starts waiting arms it while another is about to collect one), and its message, in that buffer,
-         * was replaced: the event then described the next message, which was handled twice, and its own message
-         * never (metalhostd's libdispatch dropped a voucher reference twice and trapped later). On XNU each
-         * receiving thread gets the message in its own data area. So stop the server first, take what it
-         * processed, and leave the knote disarmed while such an event is pending: the next wait or enable
-         * arms it, and an event meanwhile is read at copyout as when no thread waits (see mp_quiesce).
+         * knote's buffer (or the caller's, ext[0]) at once. An event it processed under the current value may not
+         * be collected or returned yet (a thread that stops waiting arms the knote for the others before it copies
+         * its event out; a thread that starts waiting arms it while another is about to collect one), and its
+         * message, in that buffer, was replaced: the event then described the next message, which was handled
+         * twice, and its own message never (metalhostd's libdispatch dropped a voucher reference twice and trapped
+         * later). On XNU each receiving thread gets the message in its own data area. So stop the server first,
+         * take what it processed, and leave the knote disarmed while such an event is pending: the next wait or
+         * enable arms it, and an event meanwhile is read at copyout as when no thread waits (see mp_quiesce).
          */
         mp_quiesce(kn);
         if (mp_buffer_busy(kn))
