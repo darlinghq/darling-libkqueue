@@ -33,14 +33,15 @@ knote_init(void)
 /*
  * EV_UDATA_SPECIFIC asks for a separate registration per udata value.
  * Read and write knotes have their own descriptor duplicates, Mach port
- * knotes have their own receive channels, and memorystatus knotes need
- * no per-registration backend resource.
+ * and process knotes have their own channels to the server, and
+ * memorystatus knotes need no per-registration backend resource.
  */
 static int
 knote_udata_specific(const struct knote *kn)
 {
     return ((kn->kev.filter == EVFILT_READ || kn->kev.filter == EVFILT_WRITE
-            || kn->kev.filter == EVFILT_MACHPORT || kn->kev.filter == EVFILT_MEMORYSTATUS)
+            || kn->kev.filter == EVFILT_MACHPORT || kn->kev.filter == EVFILT_PROC
+            || kn->kev.filter == EVFILT_MEMORYSTATUS)
             && (kn->kev.flags & EV_UDATA_SPECIFIC));
 }
 
