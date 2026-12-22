@@ -138,14 +138,14 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 
 	if (dst->fflags & NOTE_FORK)
 	{
-		// NOTE_TRACKERR from the server comes without a descriptor
-		if (src->kev.fflags & NOTE_TRACK && !(dst->fflags & NOTE_TRACKERR))
+		if (src->kev.fflags & NOTE_TRACK)
 		{
 			// The server automatically creates
 			// a new fd for the subprocess if NOTE_TRACK is used.
 			// This is because otherwise we would miss NOTE_EXEC
 			// most of the time.
 
+			// NOTE_TRACKERR from the server comes without a descriptor
 			if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
 				dbg_puts("evfilt_proc_copyout() no usable kqchan passed with reply");
 				dst->fflags |= NOTE_TRACKERR;
