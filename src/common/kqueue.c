@@ -347,6 +347,56 @@ kqueue_dup(int oldfd, int newfd)
 #endif
 }
 
+/* kqueue_dup() maps several descriptors to one kqueue, so mark the locked ones */
+static void _kqueue_prefork_cb(int kqfd, void* kqptr, void* private)
+{
+    struct kqueue* kq = kqptr;
+
+    if (!kq->kq_fork_locked) {
+        kqueue_lock(kq);
+        kq->kq_fork_locked = true;
+    }
+}
+
+static void _kqueue_postfork_cb(int kqfd, void* kqptr, void* private)
+{
+    struct kqueue* kq = kqptr;
+
+    if (!kq->kq_fork_locked)
+        return;
+    kq->kq_fork_locked = false;
+    if (*(bool *)private)
+        tracing_mutex_init(&kq->kq_mtx, NULL);
+    else
+        kqueue_unlock(kq);
+}
+
+/* Holds every kqueue still across a fork, so that the child does not inherit
+ * a list or tree that another thread was changing. */
+void VISIBLE kqueue_prefork(void)
+{
+    pthread_mutex_lock(&kq_mtx);
+    if (kqmap != NULL)
+        map_foreach(kqmap, _kqueue_prefork_cb, NULL);
+}
+
+/* Must run in the child before it closes any descriptor: closing one takes
+ * these locks. */
+void VISIBLE kqueue_postfork(bool child)
+{
+    if (kqmap != NULL)
+        map_foreach(kqmap, _kqueue_postfork_cb, &child);
+    if (!child) {
+        pthread_mutex_unlock(&kq_mtx);
+        return;
+    }
+    pthread_mutex_init(&kq_mtx, NULL);
+#ifdef DARLING
+    __darling_kqueue_alloc_atfork();
+    __darling_kqueue_listenregistry_atfork();
+#endif
+}
+
 static void _kqueue_close_atfork_cb(int kqfd, void* kqptr, void* private)
 {
 	struct kqueue* kq = (struct kqueue*) kqptr;
