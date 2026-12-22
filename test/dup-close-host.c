@@ -1,7 +1,7 @@
 /*
  * close(2), dup(2): closing one number of a duplicated kqueue releases that number only, the others keep the
- * kqueue, and the descriptor a waiter waits on never changes. Built by run-dup-close-host.sh around the
- * production functions.
+ * kqueue, and the descriptor a waiter waits on never changes. Knotes that are deleted or refused leave no
+ * descriptor behind. Built by run-dup-close-host.sh around the production functions.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -18,12 +18,14 @@
 #include <sys/mman.h>
 #include <sys/queue.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "tree.h"
 
 #define dbg_printf(...) ((void)0)
 #define dbg_perror(...) ((void)0)
+#define dbg_puts(...) ((void)0)
 #define slowpath(x) (x)
 #define atomic_ptr_cas(p, o, n) __sync_val_compare_and_swap(p, o, n)
 #define atomic_dec(p) __sync_sub_and_fetch((p), 1)
@@ -38,7 +40,8 @@ struct filter;
 struct knote {
     int kn_epollfd;
     int kn_flags;
-    struct { unsigned short flags; uintptr_t ident; } kev;
+    struct kqueue *kn_kq;
+    struct { unsigned short flags; uintptr_t ident; unsigned int fflags; uint64_t ext[2]; } kev;
     struct { uint32_t events; } data;
     struct { int kn_dupfd, kn_eventfd, kn_inotifyfd; } kdata;
     RB_ENTRY(knote) kn_entries;
@@ -93,6 +96,55 @@ static void kqueue_free(struct kqueue *kq)
     frees++;
 }
 void kqueue_delref(struct kqueue *);
+
+/* what the proc filter takes from Darwin and darlingserver */
+#define EV_ADD 0x1
+#define EV_ENABLE 0x4
+#define EV_EOF 0x8000
+#define EVFILT_PROC (-5)
+#define EVFILT_DROP (-100)
+#define EVFILT_DROP_POSTPROCESS (-101)
+#define NOTE_EXIT 0x80000000u
+#define NOTE_FORK 0x40000000u
+#define NOTE_TRACK 0x1
+#define NOTE_TRACKERR 0x2
+#define THREAD_ID 0
+struct kevent64_s {
+    uint64_t ident;
+    short filter;
+    unsigned short flags;
+    unsigned int fflags;
+    int64_t data;
+    uint64_t udata, ext[2];
+};
+enum { dserver_kqchan_msgnum_notification = 1, dserver_kqchan_msgnum_proc_read };
+struct header { int number, code, pid, tid; };
+typedef struct { struct header header; } dserver_kqchan_call_notification_t, dserver_kqchan_call_proc_read_t;
+typedef struct { struct header header; unsigned int fflags; int64_t data; } dserver_kqchan_reply_proc_read_t;
+#define epoll_event_dump(ev) ((void)(ev))
+static void kevent_int_to_64(const void *from, struct kevent64_s *to) { memset(to, 0, sizeof(*to)); }
+static int _dserver_rpc_kqchan_proc_open_4libkqueue(uintptr_t pid, unsigned int fflags, int *fd)
+{
+    *fd = dup(0);
+    return 0;
+}
+/* how the registration of a forked child goes: refused, a new knote, or a knote it had already */
+static enum { REFUSED, ADDED, EXISTING } registration;
+static struct knote child;
+static int kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *change)
+{
+    child.kdata.kn_dupfd = registration == ADDED ? (int)change->ext[0] : -1;
+    return registration == REFUSED ? -1 : 0;
+}
+static int filter_lookup(struct filter **filt, struct kqueue *kq, short id)
+{
+    *filt = NULL;
+    return 0;
+}
+static struct knote *knote_lookup(struct filter *filt, const struct kevent64_s *change)
+{
+    return registration == REFUSED ? NULL : &child;
+}
 
 #include "init.inc"
 #include "close.inc"
@@ -225,6 +277,56 @@ static void refused_case(int (*knote_create)(struct filter *, struct knote *), i
     instance_gone = instance;
 }
 
+/* a refused registration of a descriptor that was passed in leaves it to its owner */
+static void passed_case(void)
+{
+    struct knote k = { .kev.fflags = NOTE_PASSINGFD };
+    int fd = dup(event), instance = instance_gone;
+
+    k.kev.ext[0] = fd;
+    instance_gone = -1;
+    CHECK(evfilt_proc_knote_create(NULL, &k) == -1);
+    CHECK(is_open(fd));
+    instance_gone = instance;
+    close(fd);
+}
+
+/* the descriptor darlingserver sends with NOTE_FORK is kept by a new knote only */
+static void fork_case(int how, int kept)
+{
+    struct knote k = { .kev.fflags = NOTE_TRACK | NOTE_FORK };
+    dserver_kqchan_call_notification_t notification = { .header.number = dserver_kqchan_msgnum_notification };
+    dserver_kqchan_reply_proc_read_t reply = { .header.number = dserver_kqchan_msgnum_proc_read,
+        .fflags = NOTE_FORK };
+    union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec data = { &reply, sizeof(reply) };
+    struct msghdr message = { .msg_iov = &data, .msg_iovlen = 1, .msg_control = &control,
+        .msg_controllen = sizeof(control) };
+    struct kevent64_s event_out;
+    struct epoll_event e = { 0 };
+    int channel[2], before;
+
+    control.header = (struct cmsghdr){ CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS };
+    memcpy(CMSG_DATA(&control.header), &event, sizeof(int));
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, channel) != 0 ||
+            send(channel[1], &notification, sizeof(notification), 0) < 0 || sendmsg(channel[1], &message, 0) < 0) {
+        perror("channel");
+        exit(2);
+    }
+    k.kdata.kn_dupfd = channel[0];
+    registration = how;
+    before = open_fds();
+    CHECK(evfilt_proc_copyout(&event_out, &k, &e) == 0);
+    CHECK(open_fds() == before + kept);
+    CHECK(!!(event_out.fflags & NOTE_TRACKERR) == (how == REFUSED));
+    if (how == ADDED) {
+        CHECK(is_open(child.kdata.kn_dupfd));
+        close(child.kdata.kn_dupfd);
+    }
+    close(channel[0]);
+    close(channel[1]);
+}
+
 /* a kevent() reads kq_id, then the program duplicates the kqueue and closes the number it had */
 static void close_original(void)
 {
@@ -355,6 +457,13 @@ int main(void)
     refused_case(evfilt_read_knote_create, KNFL_REGULAR_FILE);
     refused_case(evfilt_socket_knote_create, 0);
     refused_case(evfilt_socket_knote_create, KNFL_REGULAR_FILE);
+    delete_case(evfilt_fs_knote_delete);
+    refused_case(evfilt_fs_knote_create, 0);
+    refused_case(evfilt_proc_knote_create, 0);
+    passed_case();
+    fork_case(REFUSED, 0);
+    fork_case(EXISTING, 0);
+    fork_case(ADDED, 1);
 
     printf("%s dup-close\n", failures ? "FAIL" : "PASS");
     return failures != 0;
