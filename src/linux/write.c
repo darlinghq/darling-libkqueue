@@ -147,6 +147,7 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
 
 	if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
 		dbg_printf("epoll_ctl(2): %s", strerror(errno));
+		(void) __close_for_kqueue(kn->kdata.kn_dupfd);
 		return (-1);
 	}
     return 0;
