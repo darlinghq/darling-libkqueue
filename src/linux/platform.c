@@ -235,25 +235,110 @@ restart:
     return (nret);
 }
 
+/*
+ * Copy one knote's event into event. Returns 1 if an event was stored there,
+ * 0 if it was dropped.
+ */
+static int
+deliver_knote(struct kqueue *kq, struct knote *kn, struct epoll_event *ev,
+        struct kevent64_s *event, struct kevent_qos_s *qos_out,
+        struct kevent_data_area *data)
+{
+    struct filter *filt;
+    int rv;
+
+    filt = &kq->kq_filt[~(kn->kev.filter)];
+#ifdef DARLING
+    struct kevent_qos_s *qos = qos_out;
+    if (qos)
+        qos->ext[2] = qos->ext[3] = 0;
+    if (qos && kn->kev.filter == EVFILT_MACHPORT)
+        rv = linux_machport_copyout_qos(event, kn, ev, qos, data);
+    else
+#endif
+    rv = filt->kf_copyout(event, kn, ev);
+    if (slowpath(rv < 0)) {
+        dbg_puts("knote_copyout failed");
+        /* XXX-FIXME: hard to handle this without losing events */
+        abort();
+    }
+
+    /* If an empty kevent structure is returned, the event is discarded. */
+    /* TODO: add these semantics to windows + solaris platform.c */
+
+    bool delivered = event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS;
+#ifdef DARLING
+    if (delivered && qos)
+        qos->qos = kn->kev.qos;
+#endif
+
+    if (kn->kn_flags & KNFL_KNOTE_DELETED) {
+        /* the last event of a deleted knote; there is nothing to disable or delete */
+        linux_machport_delivered(kn);
+        return (delivered);
+    }
+
+    if (!fastpath(delivered)) {
+        dbg_puts("spurious wakeup, discarding event");
+        if (event->filter != EVFILT_DROP_POSTPROCESS) {
+            return (0);
+        }
+    }
+
+    /*
+     * Certain flags cause the associated knote to be deleted
+     * or disabled.
+     */
+    if (event->flags & EV_DISPATCH) 
+        knote_disable(filt, kn); //FIXME: Error checking
+    if (event->flags & EV_ONESHOT) {
+        if ((kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2) {
+            // defer deletion until the knote is re-enabled
+            kn->kn_flags |= KNFL_DEFER_DELETE;
+        } else {
+            knote_delete(filt, kn); //FIXME: Error checking
+        }
+    }
+
+    return (delivered);
+}
+
 int
 linux_kevent_copyout_qos(struct kqueue *kq, int nready,
-        struct kevent64_s *eventlist, int nevents UNUSED, struct kevent_qos_s *event_qos,
+        struct kevent64_s *eventlist, int nevents, struct kevent_qos_s *event_qos,
         struct kevent_data_area *data)
 {
     struct epoll_event *ev;
     struct filter *filt;
     struct knote *kn;
-    int i, nret, rv;
-    struct kevent64_s* event;
-#ifdef DARLING
-    struct kevent64_s *first_event = eventlist;
-#endif
+    int i, room, nret = 0;
 
-    nret = nready;
+#define QOS_SLOT(n) (event_qos ? &event_qos[n] : NULL)
+
     for (i = 0; i < nready; i++) {
         ev = &epevt_get()[i];
+
+        if ((uintptr_t) ev->data.ptr & LINUX_EPOLL_FILTER_TAG) {
+            /*
+             * The descriptors that all the vnode knotes share: deliver as
+             * many pending knotes as there is room for, keeping a slot for
+             * each of the other ready descriptors. The rest stay pending
+             * and keep the queue readable.
+             */
+            filt = (struct filter *) ((uintptr_t) ev->data.ptr & ~LINUX_EPOLL_FILTER_TAG);
+            linux_vnode_collect(filt);
+            room = nevents - nret - (nready - i - 1);
+            while (room > 0 && (kn = linux_vnode_next_pending(filt)) != NULL) {
+                if (deliver_knote(kq, kn, ev, &eventlist[nret], QOS_SLOT(nret), data)) {
+                    nret++;
+                    room--;
+                }
+            }
+            linux_vnode_update_wake(filt);
+            continue;
+        }
+
         kn = (struct knote *) ev->data.ptr;
-        event = eventlist;
         /*
          * The knote may have been deleted or disabled by another thread
          * after epoll_wait() returned it. Such a knote must not be
@@ -262,75 +347,17 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
          * knote whose message was received before it was deleted).
          */
         if (((kn->kn_flags & KNFL_KNOTE_DELETED) || (kn->kev.flags & EV_DISABLE))
-                && !linux_machport_deliverable(kn)) {
-            nret--;
+                && !linux_machport_deliverable(kn))
             continue;
-        }
         if (kn->kev.filter == 0) {
             dbg_puts("kevent copyout for zero filter, discarding!");
-            nret--;
             continue;
         }
-        filt = &kq->kq_filt[~(kn->kev.filter)];
-#ifdef DARLING
-        struct kevent_qos_s *qos = event_qos ? &event_qos[event - first_event] : NULL;
-        if (qos)
-            qos->ext[2] = qos->ext[3] = 0;
-        if (qos && kn->kev.filter == EVFILT_MACHPORT)
-            rv = linux_machport_copyout_qos(event, kn, ev, qos, data);
-        else
-#endif
-        rv = filt->kf_copyout(event, kn, ev);
-        if (slowpath(rv < 0)) {
-            dbg_puts("knote_copyout failed");
-            /* XXX-FIXME: hard to handle this without losing events */
-            abort();
-        }
-
-        /* If an empty kevent structure is returned, the event is discarded. */
-        /* TODO: add these semantics to windows + solaris platform.c */
-
-        bool delivered = event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS;
-#ifdef DARLING
-        if (delivered && qos)
-            qos->qos = kn->kev.qos;
-#endif
-
-        if (kn->kn_flags & KNFL_KNOTE_DELETED) {
-            /* the last event of a deleted knote; there is nothing to disable or delete */
-            if (delivered)
-                eventlist++;
-            else
-                nret--;
-            linux_machport_delivered(kn);
-            continue;
-        }
-
-        if (fastpath(delivered)) {
-            eventlist++;
-        } else {
-            dbg_puts("spurious wakeup, discarding event");
-            nret--;
-            if (event->filter != EVFILT_DROP_POSTPROCESS) {
-                continue;
-            }
-        }
-
-        /*
-         * Certain flags cause the associated knote to be deleted
-         * or disabled.
-         */
-        if (event->flags & EV_DISPATCH) 
-            knote_disable(filt, kn); //FIXME: Error checking
-        if (event->flags & EV_ONESHOT) {
-            if ((kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2) {
-                // defer deletion until the knote is re-enabled
-                kn->kn_flags |= KNFL_DEFER_DELETE;
-            } else {
-                knote_delete(filt, kn); //FIXME: Error checking
-            }
-        }
+        if (deliver_knote(kq, kn, ev, &eventlist[nret], QOS_SLOT(nret), data))
+            nret++;
     }
+
+#undef QOS_SLOT
 
     linux_machport_after_copyout(kq);
 
