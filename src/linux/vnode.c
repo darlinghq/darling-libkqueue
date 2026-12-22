@@ -194,10 +194,8 @@ delete_watch(struct filter *filt, struct knote *kn)
 
     if (ifd < 0)
         return (0);
-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, ifd, NULL) < 0) {
+    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, ifd, NULL) < 0)
         dbg_perror("epoll_ctl(2)");
-        return (-1);
-    }
     (void) __close_for_kqueue(ifd);
     kn->kdata.kn_inotifyfd = -1;
 

@@ -191,10 +191,8 @@ evfilt_socket_knote_delete(struct filter *filt, struct knote *kn)
         return (0);
     }
     else {
-        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0) {
+        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0)
             dbg_perror("epoll_ctl(2)");
-            return (-1);
-        }
         (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         kn->kdata.kn_dupfd = -1;
 		return 0;
