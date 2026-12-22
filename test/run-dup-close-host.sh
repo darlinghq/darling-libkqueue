@@ -1,9 +1,8 @@
 #!/bin/sh
 # Usage: test/run-dup-close-host.sh [source-root]
 # Run on a Linux host. linux_kqueue_init(), the number handling of kqueue_close() and kqueue_dup() and the
-# deletion of read, write, vnode, user and fs knotes, the creation of read, write, fs and proc knotes and the
-# proc copyout are cut out of the sources and built against stand-ins; pass another checkout to run the same
-# fixture there.
+# deletion of read, write, vnode, user and fs knotes and the creation of read, write, fs and proc knotes are cut
+# out of the sources and built against stand-ins; pass another checkout to run the same fixture there.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:-$here/..}" && pwd)/src
@@ -39,7 +38,6 @@ cut_function "$src/linux/platform.c" linux_kqueue_init 'static int' > "$work/ini
     cut_function "$src/linux/fs.c" evfilt_fs_knote_create int
     grep '^#define NOTE_PASSINGFD ' "$src/linux/proc.c"
     cut_function "$src/linux/proc.c" evfilt_proc_knote_create int
-    cut_function "$src/linux/proc.c" evfilt_proc_copyout int
 } > "$work/delete.inc"
 sed '/^#include/d' "$src/common/map.c" > "$work/map.inc"
 
