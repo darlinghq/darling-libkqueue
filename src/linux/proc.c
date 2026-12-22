@@ -113,7 +113,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	call.header.number = dserver_kqchan_msgnum_proc_read;
 	call.header.pid = getpid();
 	call.header.tid = THREAD_ID;
-	rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
+	do {
+		rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
+	} while (rv < 0 && errno == EINTR);
 	if (rv < 0) {
 		dbg_printf("evfilt_proc_copyout() sending request failed: %d (%s)", errno, strerror(errno));
 		dst->flags |= EV_EOF | EV_ONESHOT;
@@ -122,7 +124,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 		return 0;
 	}
 
-	rv = recvmsg(src->kdata.kn_dupfd, &reply_msg, 0);
+	do {
+		rv = recvmsg(src->kdata.kn_dupfd, &reply_msg, 0);
+	} while (rv < 0 && errno == EINTR);
 	if (rv <= 0) {
 		dbg_printf("evfilt_proc_copyout() reading reply failed: %d (%s)", errno, strerror(errno));
 		dst->flags |= EV_EOF | EV_ONESHOT;
@@ -280,7 +284,9 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 	call.header.tid = THREAD_ID;
 	call.flags = kev->fflags;
 
-	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
+	do {
+		rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
+	} while (rv < 0 && errno == EINTR);
 	if (rv < 0) {
 		dbg_printf("evfilt_proc_knote_modify send failed: %d (%s)", errno, strerror(errno));
 		return -1;
@@ -292,6 +298,9 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 		if (rv < 0 && errno == EINTR)
 			continue;
 		if (rv <= 0) {
+			// the server closed the channel; recv() sets no errno for that
+			if (rv == 0)
+				errno = EPIPE;
 			dbg_printf("evfilt_proc_knote_modify recv failed: %d (%s)", errno, strerror(errno));
 			return -1;
 		}
