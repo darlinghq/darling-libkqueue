@@ -129,6 +129,13 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	dst->fflags = reply.fflags;
 	dst->data = reply.data;
 
+	// a fork of a tracked process comes with the kqchan of the child,
+	// which is ours to close unless a knote takes it
+	fd = -1;
+	reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
+	if (reply_cmsg && reply_cmsg->cmsg_level == SOL_SOCKET && reply_cmsg->cmsg_type == SCM_RIGHTS && reply_cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
+		memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
+
 	if (dst->fflags & NOTE_FORK)
 	{
 		if ((dst->flags & NOTE_TRACKERR) == 0 && src->kev.fflags & NOTE_TRACK)
@@ -138,17 +145,14 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 			// This is because otherwise we would miss NOTE_EXEC
 			// most of the time.
 
-			reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
-			if (!reply_cmsg || reply_cmsg->cmsg_level != SOL_SOCKET || reply_cmsg->cmsg_type != SCM_RIGHTS || reply_cmsg->cmsg_len != CMSG_LEN(sizeof(int))) {
+			if (fd < 0) {
 				dbg_puts("evfilt_proc_copyout() no new kqchan passed with reply");
 				return -1;
 			}
 
-			memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
-
 			if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
 				dbg_puts("evfilt_proc_copyout() failed to make new kqchan close-on-exec");
-				close(fd);
+				(void) __close_for_kqueue(fd);
 				return -1;
 			}
 
@@ -170,13 +174,12 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 			if (kevent_copyin_one(kq, &change) == -1)
 				dst->fflags |= NOTE_TRACKERR;
 
-			// the new kqchan is ours unless a new knote took it: the
-			// registration can fail, or the child can already have a knote
+			// the registration can fail, or the child can already have a knote
 			struct filter* filt;
 			filter_lookup(&filt, kq, EVFILT_PROC);
 			struct knote* child = knote_lookup(filt, &change);
-			if (!child || child->kdata.kn_dupfd != fd)
-				(void) __close_for_kqueue(fd);
+			if (child && child->kdata.kn_dupfd == fd)
+				fd = -1;
 		}
 
 		// This happens when we were added with NOTE_TRACK,
@@ -200,6 +203,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 		if (!(src->kev.fflags & NOTE_EXIT))
 			dst->filter = EVFILT_DROP_POSTPROCESS; // drop event
 	}
+
+	if (fd >= 0)
+		(void) __close_for_kqueue(fd);
 
     return (0);
 }
@@ -278,6 +284,9 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 		dbg_printf("evfilt_proc_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
 		return -1;
 	}
+
+	// copyout filters by these, as the server does
+	kn->kev.fflags = kev->fflags;
 
     return 0;
 }
