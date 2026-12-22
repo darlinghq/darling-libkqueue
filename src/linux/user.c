@@ -208,10 +208,8 @@ int
 linux_evfilt_user_knote_delete(struct filter *filt, struct knote *kn)
 {
     if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, 
-                kn->kdata.kn_eventfd, NULL) < 0) {
+                kn->kdata.kn_eventfd, NULL) < 0)
         dbg_perror("epoll_ctl(2)");
-        return (-1);
-    }
     if (__close_for_kqueue(kn->kdata.kn_eventfd) < 0) {
         dbg_perror("close(2)");
         return (-1);
