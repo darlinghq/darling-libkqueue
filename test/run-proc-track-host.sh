@@ -25,7 +25,9 @@ cut_function() {
 } > "$work/knote.inc"
 {
     grep '^#define NOTE_PASSINGFD ' "$src/linux/proc.c"
-    for f in copyout knote_create knote_modify knote_delete; do
+    # a source tree without it never takes a notification in modify
+    cut_function "$src/linux/proc.c" proc_watch 'static void'
+    for f in copyout knote_create knote_modify knote_delete knote_enable knote_disable; do
         cut_function "$src/linux/proc.c" "evfilt_proc_$f" int
     done
     cut_function "$src/common/kevent.c" kevent_copyin_one_qos 'static int'
