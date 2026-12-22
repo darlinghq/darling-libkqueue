@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -212,7 +213,7 @@ static struct kevent64_s report(struct knote *kn, unsigned int fflags, int64_t p
     int passed = -1;
 
     if (passes) {
-        passed = dup(0);
+        passed = eventfd(0, EFD_CLOEXEC);
         message.msg_control = &control;
         message.msg_controllen = sizeof(control);
         control.header = (struct cmsghdr){ CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS };
