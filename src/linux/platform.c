@@ -460,6 +460,7 @@ linux_get_descriptor_type(struct knote *kn)
      */
     if (! S_ISSOCK(sb.st_mode))
         return (0);
+    kn->kn_flags |= KNFL_SOCKET;
 
     slen = sizeof(lsock);
     lsock = 0;

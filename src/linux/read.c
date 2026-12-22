@@ -144,7 +144,9 @@ evfilt_read_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
             dst->data = 0;
         } else {
             dst->data = avail;
-            if (avail == 0)
+            /* epoll reports the EOF of a socket. There, 0 can also mean an
+               empty datagram, or data that another thread has read since. */
+            if (avail == 0 && !(src->kn_flags & KNFL_SOCKET))
                 dst->flags |= EV_EOF;
         }
     }

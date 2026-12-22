@@ -407,6 +407,76 @@ test_kevent_socket_eof(struct test_context *ctx)
     kevent_add(ctx->kqfd, &kev, ctx->client_fd, EVFILT_READ, EV_DELETE, 0, 0, &ctx->client_fd);
 }
 
+/* EV_EOF is reported together with the data that is still unread */
+void
+test_kevent_socket_eof_pending_data(struct test_context *ctx)
+{
+    struct kevent kev;
+    int fd[2];
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) < 0)
+        die("socketpair(2)");
+    if (write(fd[1], "x", 1) != 1)
+        die("write(2)");
+    if (shutdown(fd[1], SHUT_WR) < 0)
+        die("shutdown(2)");
+
+    EV_SET(&kev, fd[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(ctx->kqfd, &kev, 1, &kev, 1, NULL) != 1)
+        die("kevent(2)");
+    if (!(kev.flags & EV_EOF) || kev.data != 1)
+        die("expected EV_EOF with 1 byte of data");
+
+    kevent_add(ctx->kqfd, &kev, fd[0], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    if (close(fd[0]) < 0 || close(fd[1]) < 0)
+        die("close(2)");
+}
+
+/* An empty datagram is an event without data, not EOF */
+void
+test_kevent_socket_empty_datagram(struct test_context *ctx)
+{
+    struct kevent kev;
+    int fd[2];
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fd) < 0)
+        die("socketpair(2)");
+    if (send(fd[1], "", 0, 0) != 0)
+        die("send(2)");
+
+    EV_SET(&kev, fd[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(ctx->kqfd, &kev, 1, &kev, 1, NULL) != 1)
+        die("kevent(2)");
+    if ((kev.flags & EV_EOF) || kev.data != 0)
+        die("expected no EV_EOF and no data");
+
+    kevent_add(ctx->kqfd, &kev, fd[0], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    if (close(fd[0]) < 0 || close(fd[1]) < 0)
+        die("close(2)");
+}
+
+/* The write end of a pipe reports EOF once the read end is closed */
+void
+test_kevent_pipe_write_end_eof(struct test_context *ctx)
+{
+    struct kevent kev;
+    int fd[2];
+
+    if (pipe(fd) < 0)
+        die("pipe(2)");
+    kevent_add(ctx->kqfd, &kev, fd[1], EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (close(fd[0]) < 0)
+        die("close(2)");
+
+    kevent_get(&kev, ctx->kqfd);
+    if (!(kev.flags & EV_EOF))
+        die("expected EV_EOF");
+
+    kevent_add(ctx->kqfd, &kev, fd[1], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    if (close(fd[1]) < 0)
+        die("close(2)");
+}
+
 /* Test if EVFILT_READ works with regular files */
 void
 test_kevent_regular_file(struct test_context *ctx)
@@ -468,6 +538,9 @@ test_evfilt_read(struct test_context *ctx)
 #endif
     test(kevent_socket_listen_backlog, ctx);
     test(kevent_socket_eof, ctx);
+    test(kevent_socket_eof_pending_data, ctx);
+    test(kevent_socket_empty_datagram, ctx);
+    test(kevent_pipe_write_end_eof, ctx);
     test(kevent_regular_file, ctx);
     close(ctx->client_fd);
     close(ctx->server_fd);
