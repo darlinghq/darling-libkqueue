@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -30,11 +31,15 @@
 
 #define EV_DISABLE 0x8
 #define KNFL_REGULAR_FILE 0x1
+#define EV_ONESHOT 0x10
+#define EV_CLEAR 0x20
+#define EV_DISPATCH 0x80
 struct filter;
 struct knote {
     int kn_epollfd;
     int kn_flags;
-    struct { unsigned short flags; } kev;
+    struct { unsigned short flags; uintptr_t ident; } kev;
+    struct { uint32_t events; } data;
     struct { int kn_dupfd, kn_eventfd, kn_inotifyfd; } kdata;
     RB_ENTRY(knote) kn_entries;
 };
@@ -80,6 +85,7 @@ static int register_result;
 static int filter_register_all(struct kqueue *kq) { return register_result; }
 static int instance_gone = -1; /* an epoll instance with nothing registered: EPOLL_CTL_DEL fails on it */
 #define filter_epfd(filt) instance_gone
+static int linux_get_descriptor_type(struct knote *kn) { return 0; }
 static void kqueue_free(struct kqueue *kq)
 {
     if (kq->kq_id >= 0)
@@ -166,6 +172,11 @@ static ino_t replace(int fd)
     int file = memfd_create("other", 0);
     struct stat st;
 
+    if (file == fd) { /* close() gave the number up and it is the lowest free one: dup2() needs another */
+        file = fcntl(fd, F_DUPFD, fd + 1);
+        close(fd);
+    }
+
     if (file < 0 || fstat(file, &st) != 0 || dup2(file, fd) != fd) {
         perror("replace");
         exit(2);
@@ -191,6 +202,27 @@ static void delete_case(int (*knote_delete)(struct filter *, struct knote *))
     k.kdata.kn_dupfd = k.kdata.kn_eventfd = k.kdata.kn_inotifyfd = fd;
     knote_delete(NULL, &k);
     CHECK(!is_open(fd));
+}
+
+static int open_fds(void)
+{
+    int fd, n = 0;
+
+    for (fd = 0; fd < 1024; fd++)
+        n += is_open(fd);
+    return n;
+}
+
+/* a registration that epoll refuses (two kqueues watching each other: ELOOP) leaves no descriptor */
+static void refused_case(int (*knote_create)(struct filter *, struct knote *), int flags)
+{
+    struct knote k = { .kn_flags = flags, .kev.ident = event };
+    int before = open_fds(), instance = instance_gone;
+
+    instance_gone = -1;
+    CHECK(knote_create(NULL, &k) == -1);
+    CHECK(open_fds() == before);
+    instance_gone = instance;
 }
 
 /* a kevent() reads kq_id, then the program duplicates the kqueue and closes the number it had */
@@ -319,6 +351,10 @@ int main(void)
     delete_case(evfilt_socket_knote_delete);
     delete_case(delete_watch);
     delete_case(linux_evfilt_user_knote_delete);
+    refused_case(evfilt_read_knote_create, 0);
+    refused_case(evfilt_read_knote_create, KNFL_REGULAR_FILE);
+    refused_case(evfilt_socket_knote_create, 0);
+    refused_case(evfilt_socket_knote_create, KNFL_REGULAR_FILE);
 
     printf("%s dup-close\n", failures ? "FAIL" : "PASS");
     return failures != 0;

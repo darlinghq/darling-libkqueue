@@ -1,7 +1,7 @@
 #!/bin/sh
 # Usage: test/run-dup-close-host.sh [source-root]
 # Run on a Linux host. linux_kqueue_init(), the number handling of kqueue_close() and kqueue_dup() and the
-# deletion of read, write, vnode and user knotes are cut out of the sources and built against stand-ins; pass another checkout to run the same fixture there.
+# deletion of read, write, vnode and user knotes, and the creation of read and write knotes, are cut out of the sources and built against stand-ins; pass another checkout to run the same fixture there.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "${1:-$here/..}" && pwd)/src
@@ -31,9 +31,11 @@ cut_function "$src/linux/platform.c" linux_kqueue_init 'static int' > "$work/ini
     cut_function "$src/linux/write.c" evfilt_socket_knote_delete int
     cut_function "$src/linux/vnode.c" delete_watch int
     cut_function "$src/linux/user.c" linux_evfilt_user_knote_delete int
+    cut_function "$src/linux/read.c" evfilt_read_knote_create int
+    cut_function "$src/linux/write.c" evfilt_socket_knote_create int
 } > "$work/delete.inc"
 sed '/^#include/d' "$src/common/map.c" > "$work/map.inc"
 
-${CC:-cc} -std=gnu11 ${CFLAGS:--O2 -g} -Wall -Werror -Wno-unused-function -DDARLING=1 -I"$work" -I"$src/common" \
+${CC:-cc} -std=gnu11 ${CFLAGS:--O2 -g} -Wall -Werror -Wno-unused-function -Wno-misleading-indentation -DDARLING=1 -I"$work" -I"$src/common" \
     "$here/dup-close-host.c" -o "$work/test" -pthread
 "$work/test"
