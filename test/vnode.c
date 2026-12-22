@@ -16,6 +16,8 @@
 
 #include "common.h"
 
+#define test_id "vnode"
+
 /* Create an empty file */
 static void
 testfile_create(const char *path)
