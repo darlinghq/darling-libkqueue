@@ -169,6 +169,14 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 			
 			if (kevent_copyin_one(kq, &change) == -1)
 				dst->fflags |= NOTE_TRACKERR;
+
+			// the new kqchan is ours unless a new knote took it: the
+			// registration can fail, or the child can already have a knote
+			struct filter* filt;
+			filter_lookup(&filt, kq, EVFILT_PROC);
+			struct knote* child = knote_lookup(filt, &change);
+			if (!child || child->kdata.kn_dupfd != fd)
+				(void) __close_for_kqueue(fd);
 		}
 
 		// This happens when we were added with NOTE_TRACK,
@@ -224,12 +232,14 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
 	}
 
-	kn->kev.fflags &= ~NOTE_PASSINGFD;
-
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
         dbg_printf("epoll_ctl(2): %s", strerror(errno));
+        /* a passed descriptor stays the caller's */
+        if (!(kn->kev.fflags & NOTE_PASSINGFD))
+            (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         return (-1);
     }
+	kn->kev.fflags &= ~NOTE_PASSINGFD;
     return 0;
 }
 
