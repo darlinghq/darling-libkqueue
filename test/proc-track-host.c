@@ -273,7 +273,37 @@ int main(void)
     }
     existing = open_fds();
     out = report(kn, NOTE_FORK, 200, true);
-    CHECK(open_fds() == existing);
+    CHECK(open_fds() == existing && !(out.fflags & NOTE_TRACKERR));
+    CHECK(find(200)->kev.udata == 0x99 && find(200)->kev.fflags == NOTE_EXIT);
+    unwatch();
+
+    /* the child's knote has the udata of its parent's */
+    kn = watch(NOTE_TRACK | NOTE_FORK);
+    report(kn, NOTE_FORK, 200, true);
+    CHECK(find(200) != NULL && find(200)->kev.udata == 0x1234);
+    unwatch();
+
+    /* a pid wider than 16 bits */
+    kn = watch(NOTE_TRACK | NOTE_FORK);
+    report(kn, NOTE_FORK, 0x12345, true);
+    CHECK(find(0x12345) != NULL && find(0x2345) == NULL);
+    unwatch();
+
+    /* darlingserver could not set the child up: no descriptor, and the error reaches the program,
+     * also one which did not ask for NOTE_FORK */
+    kn = watch(NOTE_TRACK | NOTE_FORK);
+    out = report(kn, NOTE_FORK | NOTE_TRACKERR, 200, false);
+    CHECK((out.fflags & NOTE_TRACKERR) && out.filter != EVFILT_DROP && find(200) == NULL);
+    unwatch();
+    kn = watch(NOTE_TRACK);
+    out = report(kn, NOTE_FORK | NOTE_TRACKERR, 200, false);
+    CHECK((out.fflags & NOTE_TRACKERR) && out.filter != EVFILT_DROP);
+    unwatch();
+
+    /* the descriptor did not arrive (a full descriptor table) */
+    kn = watch(NOTE_TRACK | NOTE_FORK);
+    out = report(kn, NOTE_FORK, 200, false);
+    CHECK((out.fflags & NOTE_TRACKERR) && find(200) == NULL);
     unwatch();
 
     /* a channel which the knote did not ask for */
