@@ -1,7 +1,7 @@
 /*
  * close(2), dup(2): closing one number of a duplicated kqueue releases that number only, the others keep the
- * kqueue, and the descriptor a waiter waits on never changes. Built by run-dup-close-host.sh around the
- * production functions.
+ * kqueue, and the descriptor a waiter waits on never changes. Knotes that are deleted or refused leave no
+ * descriptor behind. Built by run-dup-close-host.sh around the production functions.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -38,7 +38,7 @@ struct filter;
 struct knote {
     int kn_epollfd;
     int kn_flags;
-    struct { unsigned short flags; uintptr_t ident; } kev;
+    struct { unsigned short flags; uintptr_t ident; unsigned int fflags; uint64_t ext[2]; } kev;
     struct { uint32_t events; } data;
     struct { int kn_dupfd, kn_eventfd, kn_inotifyfd; } kdata;
     RB_ENTRY(knote) kn_entries;
@@ -93,6 +93,13 @@ static void kqueue_free(struct kqueue *kq)
     frees++;
 }
 void kqueue_delref(struct kqueue *);
+
+/* what proc knote creation takes from darlingserver */
+static int _dserver_rpc_kqchan_proc_open_4libkqueue(uintptr_t pid, unsigned int fflags, int *fd)
+{
+    *fd = dup(0);
+    return 0;
+}
 
 #include "init.inc"
 #include "close.inc"
@@ -225,6 +232,20 @@ static void refused_case(int (*knote_create)(struct filter *, struct knote *), i
     instance_gone = instance;
 }
 
+/* a refused registration of a descriptor that was passed in leaves it to its owner */
+static void passed_case(void)
+{
+    struct knote k = { .kev.fflags = NOTE_PASSINGFD };
+    int fd = dup(event), instance = instance_gone;
+
+    k.kev.ext[0] = fd;
+    instance_gone = -1;
+    CHECK(evfilt_proc_knote_create(NULL, &k) == -1);
+    CHECK(is_open(fd));
+    instance_gone = instance;
+    close(fd);
+}
+
 /* a kevent() reads kq_id, then the program duplicates the kqueue and closes the number it had */
 static void close_original(void)
 {
@@ -355,6 +376,10 @@ int main(void)
     refused_case(evfilt_read_knote_create, KNFL_REGULAR_FILE);
     refused_case(evfilt_socket_knote_create, 0);
     refused_case(evfilt_socket_knote_create, KNFL_REGULAR_FILE);
+    delete_case(evfilt_fs_knote_delete);
+    refused_case(evfilt_fs_knote_create, 0);
+    refused_case(evfilt_proc_knote_create, 0);
+    passed_case();
 
     printf("%s dup-close\n", failures ? "FAIL" : "PASS");
     return failures != 0;
