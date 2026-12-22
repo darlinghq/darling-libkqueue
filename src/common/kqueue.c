@@ -303,6 +303,8 @@ kqueue_closed_fd(int fd)
 			removed |= knote_delete_ident(filt, fd);
 		if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
 			removed |= knote_delete_ident(filt, fd);
+		if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
+			removed |= knote_delete_ident(filt, fd);
 		kqueue_unlock(kq);
 
 #ifdef DARLING
