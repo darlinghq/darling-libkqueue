@@ -60,15 +60,31 @@ static void tls_setup(void)
 int
 linux_kqueue_init(struct kqueue *kq)
 {
+#ifdef DARLING
+    int number;
+#endif
+
     kq->kq_id = epoll_create(1);
     if (kq->kq_id < 0) {
         dbg_perror("epoll_create(2)");
         return (-1);
     }
 #ifdef DARLING
+    /*
+     * That is the number kqueue() hands out. The kqueue waits on a descriptor of its own, which stays until
+     * the kqueue is freed: a kevent() may read kq_id without a lock while the program closes its numbers.
+     */
+    number = kq->kq_id;
+    kq->kq_id = kq_internal_fd(_dup_4libkqueue(number));
+    if (kq->kq_id < 0) {
+        __close_for_kqueue(number);
+        errno = EMFILE;
+        return (-1);
+    }
+    (void) fcntl(number, F_SETFD, FD_CLOEXEC);
     /* a kqueue of the system's own (libdispatch's): the descriptor is not one a program has on macOS */
     if (kq->kq_internal)
-        kq->kq_id = kq_internal_fd(kq->kq_id);
+        number = kq_internal_fd(number);
 #endif
 
     LIST_INIT(&kq->kq_machports);
@@ -78,6 +94,9 @@ linux_kqueue_init(struct kqueue *kq)
     (void) fcntl(kq->kq_id, F_SETFD, FD_CLOEXEC);
 
     if (filter_register_all(kq) < 0) {
+#ifdef DARLING
+        __close_for_kqueue(number);
+#endif
         __close_for_kqueue(kq->kq_id);
         return (-1);
     }
@@ -105,7 +124,11 @@ linux_kqueue_init(struct kqueue *kq)
     }
 #endif
 
+#ifdef DARLING
+    return (number);
+#else
     return (0);
+#endif
 }
 
 void

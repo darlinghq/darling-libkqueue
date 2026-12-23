@@ -16,6 +16,8 @@
 
 #include "common.h"
 
+#define test_id "vnode"
+
 /* Create an empty file */
 static void
 testfile_create(const char *path)
@@ -392,6 +394,52 @@ test_kevent_vnode_truncate_is_attrib(struct test_context *ctx)
     kevent_add(ctx->kqfd, &kev, ctx->vnode_fd, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
 }
 
+/* kqueue(2): close() removes the descriptor's registration, pending event or
+   not, so a reuse of the number gets none; a dup() keeps its own. */
+void
+test_kevent_vnode_close_reuse(struct test_context *ctx)
+{
+    struct kevent kev;
+    char other[1100];
+    static const char bulk[4096]; /* makes the new file the larger one */
+    int a, b, a2, replace;
+
+    snprintf(other, sizeof(other), "%s.reuse", ctx->testfile);
+
+    /* replace: 0 = close() and open(), 1 = dup2() onto the watched number */
+    for (replace = 0; replace <= 1; replace++) {
+        if ((a = open(ctx->testfile, O_WRONLY)) < 0 || (a2 = dup(a)) < 0)
+            die("open");
+        kevent_add(ctx->kqfd, &kev, a, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, NULL);
+        kevent_add(ctx->kqfd, &kev, a2, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, NULL);
+        if (write(a, "x", 1) != 1) /* leaves an event pending on both */
+            die("write");
+
+        if (replace) {
+            if ((b = open(other, O_CREAT | O_WRONLY, 0600)) < 0 || dup2(b, a) != a)
+                die("dup2");
+            close(b);
+        } else {
+            close(a);
+            if ((b = open(other, O_CREAT | O_WRONLY, 0600)) != a)
+                errx(1, "%s - number %d was not reused (%d)", ctx->cur_test_id, a, b);
+        }
+
+        /* change both files: only the duplicate reports, for the old one */
+        if (write(a, bulk, sizeof(bulk)) != sizeof(bulk) || write(a2, "y", 1) != 1)
+            die("write");
+        vnode_expect(ctx->kqfd, a2, NOTE_WRITE, "write to both files");
+        EV_SET(&kev, a, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
+        if (kevent(ctx->kqfd, &kev, 1, NULL, 0, NULL) != -1 || errno != ENOENT)
+            errx(1, "%s - registration of a closed descriptor is left", ctx->cur_test_id);
+
+        close(a2); /* the last registration of the first file */
+        test_no_kevents(ctx->kqfd);
+        close(a);
+        unlink(other);
+    }
+}
+
 void
 test_kevent_vnode_del(struct test_context *ctx)
 {
@@ -500,6 +548,7 @@ test_evfilt_vnode(struct test_context *ctx)
     test(kevent_vnode_note_write, ctx);
     test(kevent_vnode_note_extend, ctx);
     test(kevent_vnode_close_other_fd, ctx);
+    test(kevent_vnode_close_reuse, ctx);
     test(kevent_vnode_oneshot_after_dropped_event, ctx);
     test(kevent_vnode_write_and_attrib_together, ctx);
     test(kevent_vnode_note_attrib, ctx);

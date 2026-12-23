@@ -191,7 +191,7 @@ struct kqueue {
     RB_ENTRY(kqueue) entries;
     LIST_HEAD(knt2free, knote) kq_tofree;
     unsigned int    kq_waiters; /* threads in kevent_wait(); protected by kq_mtx */
-    bool            kq_fork_locked; /* held by kqueue_prefork(); protected by the global kq_mtx */
+    LIST_ENTRY(kqueue) kq_live; /* in the list of kqueues not yet freed */
 #ifdef DARLING
     int             kq_close_notify; /* nonblocking eventfd for implicit note deletions */
 #endif

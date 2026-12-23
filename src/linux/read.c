@@ -197,6 +197,7 @@ evfilt_read_knote_create(struct filter *filt, struct knote *kn)
 
         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_eventfd, &ev) < 0) {
             dbg_printf("epoll_ctl(2): %s", strerror(errno));
+            (void) __close_for_kqueue(evfd);
             return (-1);
         }
         return (0);
@@ -206,6 +207,7 @@ evfilt_read_knote_create(struct filter *filt, struct knote *kn)
         fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
             dbg_printf("epoll_ctl(2): %s", strerror(errno));
+            (void) __close_for_kqueue(kn->kdata.kn_dupfd);
             return (-1);
         }
     }
@@ -257,17 +259,13 @@ evfilt_read_knote_delete(struct filter *filt, struct knote *kn)
     }
 
     if ((kn->kn_flags & KNFL_REGULAR_FILE) && (kn->kdata.kn_eventfd != -1)) {
-        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_eventfd, NULL) < 0) {
+        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_eventfd, NULL) < 0)
             dbg_perror("epoll_ctl(2)");
-            return (-1);
-        }
         (void) __close_for_kqueue(kn->kdata.kn_eventfd);
         kn->kdata.kn_eventfd = -1;
     } else {
-        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0) {
+        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0)
             dbg_perror("epoll_ctl(2)");
-            return (-1);
-        }
         (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         kn->kdata.kn_dupfd = -1;
     }

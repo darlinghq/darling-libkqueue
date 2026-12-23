@@ -129,54 +129,60 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	dst->fflags = reply.fflags;
 	dst->data = reply.data;
 
+	// a fork of a tracked process comes with the kqchan of the child,
+	// which is ours to close unless a knote takes it
+	fd = -1;
+	reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
+	if (reply_cmsg && reply_cmsg->cmsg_level == SOL_SOCKET && reply_cmsg->cmsg_type == SCM_RIGHTS && reply_cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
+		memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
+
 	if (dst->fflags & NOTE_FORK)
 	{
-		if ((dst->flags & NOTE_TRACKERR) == 0 && src->kev.fflags & NOTE_TRACK)
+		if (src->kev.fflags & NOTE_TRACK)
 		{
 			// The server automatically creates
 			// a new fd for the subprocess if NOTE_TRACK is used.
 			// This is because otherwise we would miss NOTE_EXEC
 			// most of the time.
 
-			reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
-			if (!reply_cmsg || reply_cmsg->cmsg_level != SOL_SOCKET || reply_cmsg->cmsg_type != SCM_RIGHTS || reply_cmsg->cmsg_len != CMSG_LEN(sizeof(int))) {
-				dbg_puts("evfilt_proc_copyout() no new kqchan passed with reply");
-				return -1;
-			}
-
-			memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
-
-			if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-				dbg_puts("evfilt_proc_copyout() failed to make new kqchan close-on-exec");
-				close(fd);
-				return -1;
-			}
-
-			unsigned int new_pid = reply.data & 0xffff;
-
-			dbg_printf("Received new fd %d for pid %d\n", fd, new_pid);
-
-			// Start following the child process
-			struct kqueue* kq = src->kn_kq;
-			struct kevent64_s change;
-
-			change.ident = new_pid;
-			change.filter = EVFILT_PROC;
-			change.flags = EV_ADD | EV_ENABLE;
-			change.fflags = src->kev.fflags | NOTE_PASSINGFD;
-			change.data = 0;
-			change.ext[0] = fd;
-			
-			if (kevent_copyin_one(kq, &change) == -1)
+			// NOTE_TRACKERR from the server comes without a descriptor
+			if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+				dbg_puts("evfilt_proc_copyout() no usable kqchan passed with reply");
 				dst->fflags |= NOTE_TRACKERR;
+			} else {
+				unsigned int new_pid = reply.data & NOTE_PDATAMASK;
+
+				dbg_printf("Received new fd %d for pid %d\n", fd, new_pid);
+
+				// Start following the child process
+				struct kqueue* kq = src->kn_kq;
+				struct kevent64_s change = { 0 };
+
+				change.ident = new_pid;
+				change.filter = EVFILT_PROC;
+				change.flags = EV_ADD | EV_ENABLE;
+				change.fflags = src->kev.fflags | NOTE_PASSINGFD;
+				change.udata = src->kev.udata;
+				change.ext[0] = fd;
+
+				// a child which the program watches already keeps its registration
+				struct filter* filt;
+				filter_lookup(&filt, kq, EVFILT_PROC);
+				if (!knote_lookup(filt, &change)) {
+					if (kevent_copyin_one(kq, &change) == -1)
+						dst->fflags |= NOTE_TRACKERR;
+					else
+						fd = -1; // the new knote's
+				}
+			}
 		}
 
 		// This happens when we were added with NOTE_TRACK,
 		// but not with NOTE_FORK. The kernel notifies us
 		// about the fork anyway so that we can act, but we
-		// don't deliver it to the program.
+		// don't deliver it to the program, unless tracking failed.
 
-		if (!(src->kev.fflags & NOTE_FORK))
+		if (!(src->kev.fflags & NOTE_FORK) && !(dst->fflags & NOTE_TRACKERR))
 			dst->filter = EVFILT_DROP; // drop event
 	}
 	else if (dst->fflags & NOTE_EXIT)
@@ -192,6 +198,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 		if (!(src->kev.fflags & NOTE_EXIT))
 			dst->filter = EVFILT_DROP_POSTPROCESS; // drop event
 	}
+
+	if (fd >= 0)
+		(void) __close_for_kqueue(fd);
 
     return (0);
 }
@@ -224,12 +233,14 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
 	}
 
-	kn->kev.fflags &= ~NOTE_PASSINGFD;
-
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
         dbg_printf("epoll_ctl(2): %s", strerror(errno));
+        /* a passed descriptor stays the caller's */
+        if (!(kn->kev.fflags & NOTE_PASSINGFD))
+            (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         return (-1);
     }
+	kn->kev.fflags &= ~NOTE_PASSINGFD;
     return 0;
 }
 
@@ -268,6 +279,9 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 		dbg_printf("evfilt_proc_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
 		return -1;
 	}
+
+	// copyout filters by these, as the server does
+	kn->kev.fflags = kev->fflags;
 
     return 0;
 }
