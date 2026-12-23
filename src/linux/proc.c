@@ -31,6 +31,21 @@
 
 #define NOTE_PASSINGFD 0x100000
 
+/*
+ * EPOLLOUT in data.events: the notification is off the socket already. The
+ * socket is writable, so epoll keeps reporting the knote until it is copied out.
+ */
+static void
+proc_watch(struct knote *kn, uint32_t events)
+{
+    struct epoll_event ev = { .events = events, .data.ptr = kn };
+
+    kn->data.events = events;
+    /* a disabled knote is not registered; enabling it adds these events */
+    if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_MOD, kn->kdata.kn_dupfd, &ev) < 0)
+        dbg_perror("epoll_ctl(2)");
+}
+
 int
 evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 {
@@ -58,39 +73,49 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	epoll_event_dump(ev);
 	kevent_int_to_64(&src->kev, dst);
 
-	// first, read the notification.
-	// another thread waiting on this kqueue may already have taken the
-	// notification this wakeup was for (see evfilt_machport_copyout());
-	// drop the event then instead of waiting for the next one with the
-	// kqueue locked. the server notifies again after a read if events remain.
-	do {
-		rv = recv(src->kdata.kn_dupfd, &notification, sizeof(notification), MSG_DONTWAIT);
-	} while (rv < 0 && errno == EINTR);
-	if (rv < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-		dst->filter = EVFILT_DROP;
-		return 0;
+	if (src->data.events & EPOLLOUT)
+	{
+		// evfilt_proc_knote_modify() took the notification
+		proc_watch(src, EPOLLIN);
 	}
-	if (rv <= 0) {
-		dbg_printf("evfilt_proc_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
-		dst->flags |= EV_EOF | EV_ONESHOT;
-		dst->fflags = NOTE_EXIT;
-		dst->data = 0;
-		return 0;
-	}
+	else
+	{
+		// first, read the notification.
+		// another thread waiting on this kqueue may already have taken the
+		// notification this wakeup was for (see evfilt_machport_copyout());
+		// drop the event then instead of waiting for the next one with the
+		// kqueue locked. the server notifies again after a read if events remain.
+		do {
+			rv = recv(src->kdata.kn_dupfd, &notification, sizeof(notification), MSG_DONTWAIT);
+		} while (rv < 0 && errno == EINTR);
+		if (rv < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			dst->filter = EVFILT_DROP;
+			return 0;
+		}
+		if (rv <= 0) {
+			dbg_printf("evfilt_proc_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
+			dst->flags |= EV_EOF | EV_ONESHOT;
+			dst->fflags = NOTE_EXIT;
+			dst->data = 0;
+			return 0;
+		}
 
-	if (notification.header.number != dserver_kqchan_msgnum_notification) {
-		dbg_puts("evfilt_proc_copyout() read invalid notification");
-		dst->flags |= EV_EOF | EV_ONESHOT;
-		dst->fflags = NOTE_EXIT;
-		dst->data = 0;
-		return 0;
+		if (notification.header.number != dserver_kqchan_msgnum_notification) {
+			dbg_puts("evfilt_proc_copyout() read invalid notification");
+			dst->flags |= EV_EOF | EV_ONESHOT;
+			dst->fflags = NOTE_EXIT;
+			dst->data = 0;
+			return 0;
+		}
 	}
 
 	// next, request the data
 	call.header.number = dserver_kqchan_msgnum_proc_read;
 	call.header.pid = getpid();
 	call.header.tid = THREAD_ID;
-	rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
+	do {
+		rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
+	} while (rv < 0 && errno == EINTR);
 	if (rv < 0) {
 		dbg_printf("evfilt_proc_copyout() sending request failed: %d (%s)", errno, strerror(errno));
 		dst->flags |= EV_EOF | EV_ONESHOT;
@@ -99,7 +124,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 		return 0;
 	}
 
-	rv = recvmsg(src->kdata.kn_dupfd, &reply_msg, 0);
+	do {
+		rv = recvmsg(src->kdata.kn_dupfd, &reply_msg, 0);
+	} while (rv < 0 && errno == EINTR);
 	if (rv <= 0) {
 		dbg_printf("evfilt_proc_copyout() reading reply failed: %d (%s)", errno, strerror(errno));
 		dst->flags |= EV_EOF | EV_ONESHOT;
@@ -257,16 +284,30 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 	call.header.tid = THREAD_ID;
 	call.flags = kev->fflags;
 
-	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
+	do {
+		rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
+	} while (rv < 0 && errno == EINTR);
 	if (rv < 0) {
 		dbg_printf("evfilt_proc_knote_modify send failed: %d (%s)", errno, strerror(errno));
 		return -1;
 	}
 
-	rv = recv(kn->kdata.kn_dupfd, &reply, sizeof(reply), 0);
-	if (rv < 0) {
-		dbg_printf("evfilt_proc_knote_modify recv failed: %d (%s)", errno, strerror(errno));
-		return -1;
+	// a notification the server sent before it got the call comes first
+	for (;;) {
+		rv = recv(kn->kdata.kn_dupfd, &reply, sizeof(reply), 0);
+		if (rv < 0 && errno == EINTR)
+			continue;
+		if (rv <= 0) {
+			// the server closed the channel; recv() sets no errno for that
+			if (rv == 0)
+				errno = EPIPE;
+			dbg_printf("evfilt_proc_knote_modify recv failed: %d (%s)", errno, strerror(errno));
+			return -1;
+		}
+		if (reply.header.number != dserver_kqchan_msgnum_notification)
+			break;
+		// the server sends no other until the event is read
+		proc_watch(kn, EPOLLIN | EPOLLOUT);
 	}
 
 	if (reply.header.number != dserver_kqchan_msgnum_proc_modify) {

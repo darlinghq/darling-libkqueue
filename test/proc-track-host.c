@@ -1,5 +1,6 @@
 /*
  * NOTE_TRACK: the descriptor darlingserver sends for a forked child is kept by the child's knote or closed.
+ * A notification which crosses a modify call does not lose its event.
  * Built by run-proc-track-host.sh around the production functions.
  */
 #define _GNU_SOURCE
@@ -118,7 +119,29 @@ static int filter_lookup(struct filter **filt, struct kqueue *kq, short id)
 }
 
 #include "knote.inc"
+/* calls of the filter which a signal interrupts, each once */
+static int interrupt_send, interrupt_recvmsg;
+static ssize_t interrupted_send(int fd, const void *buf, size_t len, int flags)
+{
+    if (interrupt_send && interrupt_send--) {
+        errno = EINTR;
+        return -1;
+    }
+    return send(fd, buf, len, flags);
+}
+static ssize_t interrupted_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    if (interrupt_recvmsg && interrupt_recvmsg--) {
+        errno = EINTR;
+        return -1;
+    }
+    return recvmsg(fd, msg, flags);
+}
+#define send interrupted_send
+#define recvmsg interrupted_recvmsg
 #include "proc.inc"
+#undef send
+#undef recvmsg
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
@@ -166,7 +189,8 @@ static struct knote *find(uint64_t pid)
 static struct knote *watch(unsigned int fflags)
 {
     kq = (struct kqueue){ .kq_filt[0] = { .kf_id = EVFILT_PROC, .kn_create = evfilt_proc_knote_create,
-        .kn_modify = evfilt_proc_knote_modify, .kn_delete = evfilt_proc_knote_delete } };
+        .kn_modify = evfilt_proc_knote_modify, .kn_delete = evfilt_proc_knote_delete,
+        .kn_enable = evfilt_proc_knote_enable, .kn_disable = evfilt_proc_knote_disable } };
     proc = &kq.kq_filt[0];
     pthread_rwlock_init(&proc->kf_knote_mtx, NULL);
     epfd = epoll_create1(0);
@@ -196,11 +220,11 @@ static void modify(unsigned int fflags)
 
     CHECK(send(server, &reply, sizeof(reply), 0) == sizeof(reply));
     CHECK(change(100, EV_ADD, fflags, 0x1234) == 0);
-    CHECK(recv(server, &call, sizeof(call), 0) == sizeof(call) && call.flags == fflags);
+    CHECK(recv(server, &call, sizeof(call), MSG_DONTWAIT) == sizeof(call) && call.flags == fflags);
 }
 
 /* the event of the watched process: what darlingserver answers is queued ahead of the request */
-static struct kevent64_s report(struct knote *kn, unsigned int fflags, int64_t pid, bool passes)
+static struct kevent64_s answer(struct knote *kn, unsigned int fflags, int64_t pid, bool passes, bool notify)
 {
     dserver_kqchan_call_notification_t notification = { { .number = dserver_kqchan_msgnum_notification } };
     dserver_kqchan_reply_proc_read_t reply = { { .number = dserver_kqchan_msgnum_proc_read }, fflags, pid };
@@ -219,12 +243,34 @@ static struct kevent64_s report(struct knote *kn, unsigned int fflags, int64_t p
         control.header = (struct cmsghdr){ CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS };
         memcpy(CMSG_DATA(&control.header), &passed, sizeof(int));
     }
-    CHECK(send(server, &notification, sizeof(notification), 0) >= 0 && sendmsg(server, &message, 0) >= 0);
+    CHECK(!notify || send(server, &notification, sizeof(notification), 0) >= 0);
+    CHECK(sendmsg(server, &message, 0) >= 0);
     if (passes)
         close(passed);
     CHECK(evfilt_proc_copyout(&out, kn, &e) == 0);
     CHECK(recv(server, &request, sizeof(request), MSG_DONTWAIT) == sizeof(request));
     return out;
+}
+
+static struct kevent64_s report(struct knote *kn, unsigned int fflags, int64_t pid, bool passes)
+{
+    return answer(kn, fflags, pid, passes, true);
+}
+
+/* the kqueue has the knote to copy out */
+static bool ready(void)
+{
+    struct epoll_event e;
+
+    return epoll_wait(epfd, &e, 1, 0) == 1;
+}
+
+/* darlingserver's notification is on its way when the program repeats its EV_ADD */
+static void notify(void)
+{
+    dserver_kqchan_call_notification_t notification = { { .number = dserver_kqchan_msgnum_notification } };
+
+    CHECK(send(server, &notification, sizeof(notification), 0) == sizeof(notification));
 }
 
 /* a fork reported with the child's channel: the descriptors it leaves open, after the child's knote is gone */
@@ -318,6 +364,58 @@ int main(void)
     existing = open_fds();
     out = report(kn, NOTE_FORK, 200, true);
     CHECK(find(200) != NULL && open_fds() == existing + 1);
+    unwatch();
+
+    /* a modify which finds a notification ahead of its reply: the event is copied out afterwards */
+    kn = watch(NOTE_FORK);
+    notify();
+    modify(NOTE_FORK | NOTE_EXIT);
+    CHECK(kn->kev.fflags == (NOTE_FORK | NOTE_EXIT) && ready());
+    modify(NOTE_FORK); /* again, before the event was taken */
+    CHECK(ready());
+    out = answer(kn, NOTE_FORK, 200, false, false);
+    CHECK(out.fflags == NOTE_FORK && !(out.flags & EV_EOF) && !ready());
+    out = report(kn, NOTE_FORK, 200, false); /* the next one comes as usual */
+    CHECK(out.fflags == NOTE_FORK && !(out.flags & EV_EOF) && !ready());
+    unwatch();
+
+    /* the same on a disabled knote */
+    kn = watch(NOTE_FORK);
+    CHECK(change(100, EV_DISABLE, 0, 0x1234) == 0);
+    notify();
+    {
+        dserver_kqchan_reply_proc_modify_t reply = { { .number = dserver_kqchan_msgnum_proc_modify } };
+
+        CHECK(send(server, &reply, sizeof(reply), 0) == sizeof(reply));
+        CHECK(change(100, EV_ADD | EV_DISABLE, NOTE_FORK, 0x1234) == 0);
+        CHECK(recv(server, &reply, sizeof(reply), 0) > 0 && !ready());
+    }
+    CHECK(change(100, EV_ENABLE, 0, 0x1234) == 0 && ready());
+    out = answer(kn, NOTE_FORK, 200, false, false);
+    CHECK(out.fflags == NOTE_FORK && !ready());
+    unwatch();
+
+    /* a signal interrupts the calls of copyout and modify */
+    kn = watch(NOTE_FORK);
+    interrupt_send = 1;
+    out = report(kn, NOTE_FORK, 200, false);
+    CHECK(out.fflags == NOTE_FORK && !(out.flags & EV_EOF));
+    unwatch();
+    kn = watch(NOTE_FORK);
+    interrupt_recvmsg = 1;
+    out = report(kn, NOTE_FORK, 200, false);
+    CHECK(out.fflags == NOTE_FORK && !(out.flags & EV_EOF));
+    unwatch();
+    watch(NOTE_FORK);
+    interrupt_send = 1;
+    modify(NOTE_FORK | NOTE_EXIT);
+    unwatch();
+
+    /* darlingserver closes the channel before it replies to a modify */
+    watch(NOTE_FORK);
+    CHECK(shutdown(server, SHUT_WR) == 0);
+    errno = 0;
+    CHECK(change(100, EV_ADD, NOTE_FORK, 0x1234) == -1 && errno == EPIPE);
     unwatch();
 
     printf("%s proc-track\n", failures ? "FAIL" : "PASS");
