@@ -187,6 +187,14 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
     /* Set the initial expiration */
     dst->it_value.tv_sec = sec;
     dst->it_value.tv_nsec = nsec;
+
+    /* A deadline that is this very moment (or a delay of 0, or under a
+     * nanosecond) is due at once, but an it_value of 0 disarms a timerfd: the
+     * timer never fired. libdispatch keeps all the timers of a queue on one
+     * knote, armed again only when it fires, so one such deadline stopped
+     * every later timer of the process. */
+    if (sec == 0 && nsec == 0)
+        dst->it_value.tv_nsec = 1;
     dbg_printf("%s", itimerspec_dump(dst));
 }
 
