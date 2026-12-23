@@ -127,11 +127,15 @@ static struct kqueue kq;
 static struct filter *proc;
 /* darlingserver's end of the watched process' channel */
 static int server;
+/* what darlingserver answers instead of a channel, as -errno */
+static int refusal;
 
 static int _dserver_rpc_kqchan_proc_open_4libkqueue(uintptr_t pid, unsigned int fflags, int *fd)
 {
     int channel[2];
 
+    if (refusal)
+        return refusal;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, channel) != 0)
         return -errno;
     *fd = channel[0];
@@ -318,6 +322,17 @@ int main(void)
     existing = open_fds();
     out = report(kn, NOTE_FORK, 200, true);
     CHECK(find(200) != NULL && open_fds() == existing + 1);
+    unwatch();
+
+    /* a process that has ended is ESRCH, any other failure EBADF; neither leaves a knote */
+    kn = watch(NOTE_EXIT);
+    refusal = -ESRCH;
+    errno = 0;
+    CHECK(change(300, EV_ADD, NOTE_EXIT, 0) == -1 && errno == ESRCH && find(300) == NULL);
+    refusal = -ENOMEM;
+    errno = 0;
+    CHECK(change(300, EV_ADD, NOTE_EXIT, 0) == -1 && errno == EBADF && find(300) == NULL);
+    refusal = 0;
     unwatch();
 
     printf("%s proc-track\n", failures ? "FAIL" : "PASS");

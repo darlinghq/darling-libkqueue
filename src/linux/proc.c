@@ -227,7 +227,8 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags, &kn->kdata.kn_dupfd);
 		if (ret < 0) {
 			dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
-			return -1;
+			// (XNU's error for a process that has ended: libdispatch makes the exit event of it itself; any other is a failure)
+			return ret == -ESRCH ? -ESRCH : -1;
 		}
 
 		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
