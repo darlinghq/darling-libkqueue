@@ -46,6 +46,7 @@ struct knote {
 static int knote_cmp(struct knote *a, struct knote *b) { return a < b ? -1 : a > b; }
 struct filter {
     RB_HEAD(knt, knote) kf_knote;
+    int kf_inotifyfd, kf_vnode_wakefd;
 };
 RB_GENERATE(knt, knote, kn_entries, knote_cmp)
 struct kqueue {
@@ -220,6 +221,16 @@ static int open_fds(void)
     return n;
 }
 
+/* the vnode knotes of a kqueue share the filter's descriptors, which go with the filter */
+static void vnode_destroy_case(void)
+{
+    struct filter f = { .kf_inotifyfd = dup(event), .kf_vnode_wakefd = dup(event) };
+    int inotifyfd = f.kf_inotifyfd, wakefd = f.kf_vnode_wakefd;
+
+    evfilt_vnode_destroy(&f);
+    CHECK(!is_open(inotifyfd) && !is_open(wakefd));
+}
+
 /* a registration that epoll refuses (two kqueues watching each other: ELOOP) leaves no descriptor */
 static void refused_case(int (*knote_create)(struct filter *, struct knote *), int flags)
 {
@@ -370,7 +381,7 @@ int main(void)
     instance_gone = epoll_create1(0);
     delete_case(evfilt_read_knote_delete);
     delete_case(evfilt_socket_knote_delete);
-    delete_case(delete_watch);
+    vnode_destroy_case();
     delete_case(linux_evfilt_user_knote_delete);
     refused_case(evfilt_read_knote_create, 0);
     refused_case(evfilt_read_knote_create, KNFL_REGULAR_FILE);

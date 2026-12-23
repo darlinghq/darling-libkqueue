@@ -14,6 +14,8 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <fcntl.h>
+
 #include "private.h"
 
 #ifndef NDEBUG
@@ -115,13 +117,239 @@ read_events(char *buf, size_t len, int inofd)
     return (n);
 }
 
+/*
+ * All the vnode knotes of a kqueue share one inotify instance: the number of
+ * instances a user may have is small (fs.inotify.max_user_instances), while a
+ * process may watch hundreds of vnodes. inotify has one watch per inode and
+ * instance, so knotes of one inode share a watch whose mask is the union of
+ * theirs; each knote drops the events it did not ask for. The events read from
+ * the instance are accumulated in the knotes they belong to until they are
+ * copied out. Everything here runs with the kqueue locked.
+ */
+static void
+close_instance(struct filter *filt)
+{
+    if (filt->kf_inotifyfd >= 0) {
+        (void) __close_for_kqueue(filt->kf_inotifyfd);
+        filt->kf_inotifyfd = -1;
+    }
+    if (filt->kf_vnode_wakefd >= 0) {
+        (void) __close_for_kqueue(filt->kf_vnode_wakefd);
+        filt->kf_vnode_wakefd = -1;
+    }
+}
+
+static int
+open_instance(struct filter *filt)
+{
+    struct epoll_event ev;
+
+    if (filt->kf_inotifyfd >= 0)
+        return (0);
+
+    filt->kf_inotifyfd = kq_internal_fd(inotify_init1(IN_NONBLOCK));
+    if (filt->kf_inotifyfd < 0) {
+        dbg_perror("inotify_init1(2)");
+        return (-1);
+    }
+    filt->kf_vnode_wakefd = kq_internal_fd(eventfd(0, 0));
+    if (filt->kf_vnode_wakefd < 0
+            || fcntl(filt->kf_vnode_wakefd, F_SETFL, O_NONBLOCK) < 0) {
+        dbg_perror("eventfd(2)");
+        goto errout;
+    }
+    (void) fcntl(filt->kf_inotifyfd, F_SETFD, FD_CLOEXEC);
+    (void) fcntl(filt->kf_vnode_wakefd, F_SETFD, FD_CLOEXEC);
+
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = (void *) ((uintptr_t) filt | LINUX_EPOLL_FILTER_TAG);
+    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, filt->kf_inotifyfd, &ev) < 0
+            || epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, filt->kf_vnode_wakefd, &ev) < 0) {
+        dbg_perror("epoll_ctl(2)");
+        goto errout;
+    }
+
+    return (0);
+
+errout:
+    close_instance(filt);
+    return (-1);
+}
+
+static void
+queue_knote(struct filter *filt, struct knote *kn)
+{
+    if (!kn->kn_vn.queued) {
+        kn->kn_vn.queued = 1;
+        TAILQ_INSERT_TAIL(&filt->kf_vnode_pending, kn, kn_vn.pending);
+    }
+}
+
+static void
+clear_events(struct knote *kn)
+{
+    kn->kn_vn.mask = 0;
+    kn->kn_vn.entries = 0;
+    kn->kn_vn.subdirs = 0;
+    kn->kn_vn.moved_dir = 0;
+}
+
+static void
+accumulate_event(struct filter *filt, struct knote *kn, const struct inotify_event *evt)
+{
+    if (evt->len == 0) {
+        kn->kn_vn.mask |= evt->mask;
+        queue_knote(filt, kn);
+        return;
+    }
+
+    /* A named event is about an entry of the watched directory. Writes
+       to and attribute changes of the entries are not events of the
+       directory; only adding, removing and renaming entries are. */
+    if (!(evt->mask & IN_ENTRY_EVENTS))
+        return;
+    kn->kn_vn.entries = 1;
+    queue_knote(filt, kn);
+    if (!(evt->mask & IN_ISDIR))
+        return;
+
+    /* Adding or removing a subdirectory changes the directory's link
+       count; renaming one within the directory does not. The two
+       halves of such a rename are queued next to each other. */
+    if ((evt->mask & IN_MOVED_TO) && kn->kn_vn.moved_dir
+            && evt->cookie == kn->kn_vn.moved_cookie) {
+        kn->kn_vn.moved_dir = 0;
+        return;
+    }
+    if (kn->kn_vn.moved_dir)
+        kn->kn_vn.subdirs = 1;
+    kn->kn_vn.moved_dir = 0;
+    if (evt->mask & IN_MOVED_FROM) {
+        kn->kn_vn.moved_dir = 1;
+        kn->kn_vn.moved_cookie = evt->cookie;
+    } else {
+        kn->kn_vn.subdirs = 1;
+    }
+}
+
+/* Events were lost: work out what changed from the vnodes themselves */
+static void
+recover_from_overflow(struct filter *filt)
+{
+    struct knote *kn;
+    struct stat sb;
+
+    TAILQ_FOREACH(kn, &filt->kf_vnode_watching, kn_vn.watching) {
+        if (fstat(kn->kev.ident, &sb) < 0)
+            continue;
+        if (VNODE_MTIME(&sb).tv_sec != kn->data.vnode.mtime_sec
+                || VNODE_MTIME(&sb).tv_nsec != kn->data.vnode.mtime_nsec
+                || sb.st_size != kn->data.vnode.size)
+            kn->kn_vn.mask |= IN_MODIFY;
+        if (sb.st_nlink != kn->data.vnode.nlink || sb.st_mode != kn->data.vnode.mode
+                || sb.st_uid != kn->data.vnode.uid || sb.st_gid != kn->data.vnode.gid)
+            kn->kn_vn.mask |= IN_ATTRIB;
+        if (kn->kn_vn.mask != 0)
+            queue_knote(filt, kn);
+    }
+}
+
+/* Hand every event queued on the inotify instance to the knotes watching it */
+void
+linux_vnode_collect(struct filter *filt)
+{
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    struct inotify_event *evt;
+    struct knote *kn, *next;
+    ssize_t n, off;
+
+    if (filt->kf_inotifyfd < 0)
+        return;
+    while ((n = read_events(buf, sizeof(buf), filt->kf_inotifyfd)) > 0) {
+        for (off = 0; off + (ssize_t) sizeof(*evt) <= n; off += sizeof(*evt) + evt->len) {
+            evt = (struct inotify_event *) (buf + off);
+            dbg_printf("inotify event: %s", inotify_event_dump(evt));
+            if (evt->mask & IN_Q_OVERFLOW) {
+                recover_from_overflow(filt);
+                continue;
+            }
+            for (kn = TAILQ_FIRST(&filt->kf_vnode_watching); kn != NULL; kn = next) {
+                next = TAILQ_NEXT(kn, kn_vn.watching);
+                if (kn->kn_vn.wd != evt->wd)
+                    continue;
+                accumulate_event(filt, kn, evt);
+                /* the kernel removed the watch; its number may be reused */
+                if (evt->mask & IN_IGNORED) {
+                    TAILQ_REMOVE(&filt->kf_vnode_watching, kn, kn_vn.watching);
+                    kn->kn_vn.wd = -1;
+                }
+            }
+        }
+    }
+    if (!TAILQ_EMPTY(&filt->kf_vnode_pending)) {
+        uint64_t one = 1;
+
+        (void) write(filt->kf_vnode_wakefd, &one, sizeof(one));
+    }
+}
+
+struct knote *
+linux_vnode_next_pending(struct filter *filt)
+{
+    struct knote *kn = TAILQ_FIRST(&filt->kf_vnode_pending);
+
+    if (kn != NULL) {
+        TAILQ_REMOVE(&filt->kf_vnode_pending, kn, kn_vn.pending);
+        kn->kn_vn.queued = 0;
+    }
+    return (kn);
+}
+
+void
+linux_vnode_update_wake(struct filter *filt)
+{
+    uint64_t count;
+
+    if (filt->kf_vnode_wakefd >= 0 && TAILQ_EMPTY(&filt->kf_vnode_pending))
+        (void) read(filt->kf_vnode_wakefd, &count, sizeof(count));
+}
+
+void
+linux_vnode_atfork(struct filter *filt)
+{
+    /* The child shares the parent's inotify instance: only close its
+       descriptors, never remove watches from it. */
+    close_instance(filt);
+    TAILQ_INIT(&filt->kf_vnode_watching);
+    TAILQ_INIT(&filt->kf_vnode_pending);
+}
+
+static int
+evfilt_vnode_init(struct filter *filt)
+{
+    filt->kf_inotifyfd = -1;
+    filt->kf_vnode_wakefd = -1;
+    TAILQ_INIT(&filt->kf_vnode_watching);
+    TAILQ_INIT(&filt->kf_vnode_pending);
+    return (0);
+}
+
+static void
+evfilt_vnode_destroy(struct filter *filt)
+{
+    close_instance(filt);
+}
+
 static int
 add_watch(struct filter *filt, struct knote *kn)
 {
-    struct epoll_event ev;
-    int ifd;
     char path[PATH_MAX];
     uint32_t mask;
+    int wd;
+
+    if (kn->kn_vn.wd >= 0)
+        return (0);
 
     /* Convert the fd to a pathname */
     if (linux_fd_to_path(&path[0], sizeof(path), kn->kev.ident) < 0)
@@ -152,52 +380,48 @@ add_watch(struct filter *filt, struct knote *kn)
     if (mask == 0)
         mask = IN_ATTRIB; /* inotify rejects an empty mask; its events are dropped */
 
-    /* Create an inotify descriptor */
-    ifd = kq_internal_fd(inotify_init1(IN_NONBLOCK));
-    if (ifd < 0) {
-        dbg_perror("inotify_init1(2)");
+    if (open_instance(filt) < 0)
+        return (-1);
+    /* Events that happened before this registration are not its events */
+    linux_vnode_collect(filt);
+
+    dbg_printf("inotify_add_watch(2); inofd=%d, %s, path=%s",
+            filt->kf_inotifyfd, inotify_mask_dump(mask), path);
+    wd = inotify_add_watch(filt->kf_inotifyfd, path, mask | IN_MASK_ADD);
+    if (wd < 0) {
+        dbg_perror("inotify_add_watch(2)");
         return (-1);
     }
 
-    /* Add the watch */
-    dbg_printf("inotify_add_watch(2); inofd=%d, %s, path=%s", 
-            ifd, inotify_mask_dump(mask), path);
-    kn->kev.data = inotify_add_watch(ifd, path, mask);
-    if (kn->kev.data < 0) {
-        dbg_perror("inotify_add_watch(2)");
-        goto errout;
-    }
-
-    /* Add the inotify fd to the epoll set */
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.ptr = kn;
-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, ifd, &ev) < 0) {
-        dbg_perror("epoll_ctl(2)");
-        goto errout;
-    }
-
-    kn->kdata.kn_inotifyfd = ifd;
+    kn->kn_vn.wd = wd;
+    clear_events(kn);
+    TAILQ_INSERT_TAIL(&filt->kf_vnode_watching, kn, kn_vn.watching);
 
     return (0);
-
-errout:
-    kn->kdata.kn_inotifyfd = -1;
-    (void) __close_for_kqueue(ifd);
-    return (-1);
 }
 
 static int
 delete_watch(struct filter *filt, struct knote *kn)
 {
-    int ifd = kn->kdata.kn_inotifyfd;
+    struct knote *other;
+    int wd = kn->kn_vn.wd;
 
-    if (ifd < 0)
+    if (kn->kn_vn.queued) {
+        TAILQ_REMOVE(&filt->kf_vnode_pending, kn, kn_vn.pending);
+        kn->kn_vn.queued = 0;
+        linux_vnode_update_wake(filt);
+    }
+    if (wd < 0)
         return (0);
-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, ifd, NULL) < 0)
-        dbg_perror("epoll_ctl(2)");
-    (void) __close_for_kqueue(ifd);
-    kn->kdata.kn_inotifyfd = -1;
+    TAILQ_REMOVE(&filt->kf_vnode_watching, kn, kn_vn.watching);
+    kn->kn_vn.wd = -1;
+
+    TAILQ_FOREACH(other, &filt->kf_vnode_watching, kn_vn.watching) {
+        if (other->kn_vn.wd == wd)
+            return (0);
+    }
+    /* fails only if the kernel already dropped the watch */
+    (void) inotify_rm_watch(filt->kf_inotifyfd, wd);
 
     return (0);
 }
@@ -205,60 +429,15 @@ delete_watch(struct filter *filt, struct knote *kn)
 int
 evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED)
 {
-    /* One read returns every queued event that fits; all of them belong to
-       this copyout, so none may be left to be dropped with the first. */
-    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-    struct inotify_event *evt;
     struct stat sb;
-    uint32_t mask = 0;      /* events of the vnode itself */
+    uint32_t mask = src->kn_vn.mask;    /* events of the vnode itself */
     uint32_t fflags = 0;
-    int entries = 0;        /* an entry of the directory changed */
-    int subdirs = 0;        /* a subdirectory was added or removed */
-    int moved_dir = 0;      /* a subdirectory was renamed from this directory... */
-    uint32_t moved_cookie = 0; /* ...in the rename with this cookie */
+    int entries = src->kn_vn.entries;
+    int subdirs = src->kn_vn.subdirs || src->kn_vn.moved_dir;
     int attrib;
     int truncated = 0;
-    ssize_t n, off;
 
-    n = read_events(buf, sizeof(buf), src->kdata.kn_inotifyfd);
-    if (n < 0)
-        return (-1);
-    for (off = 0; off + (ssize_t) sizeof(*evt) <= n; off += sizeof(*evt) + evt->len) {
-        evt = (struct inotify_event *) (buf + off);
-        dbg_printf("inotify event: %s", inotify_event_dump(evt));
-        if (evt->len == 0) {
-            mask |= evt->mask;
-            continue;
-        }
-
-        /* A named event is about an entry of the watched directory. Writes
-           to and attribute changes of the entries are not events of the
-           directory; only adding, removing and renaming entries are. */
-        if (!(evt->mask & IN_ENTRY_EVENTS))
-            continue;
-        entries = 1;
-        if (!(evt->mask & IN_ISDIR))
-            continue;
-
-        /* Adding or removing a subdirectory changes the directory's link
-           count; renaming one within the directory does not. The two
-           halves of such a rename are queued next to each other. */
-        if ((evt->mask & IN_MOVED_TO) && moved_dir && evt->cookie == moved_cookie) {
-            moved_dir = 0;
-            continue;
-        }
-        if (moved_dir)
-            subdirs = 1;
-        moved_dir = 0;
-        if (evt->mask & IN_MOVED_FROM) {
-            moved_dir = 1;
-            moved_cookie = evt->cookie;
-        } else {
-            subdirs = 1;
-        }
-    }
-    if (moved_dir)
-        subdirs = 1;
+    clear_events(src);
 
     kevent_int_to_64(&src->kev, dst);
     dst->data = 0;
@@ -341,6 +520,7 @@ evfilt_vnode_knote_create(struct filter *filt, struct knote *kn)
     }
     vnode_snapshot(kn, &sb);
     kn->kev.data = -1;
+    kn->kn_vn.wd = -1;
 
     return (add_watch(filt, kn));
 }
@@ -380,8 +560,8 @@ evfilt_vnode_knote_disable(struct filter *filt, struct knote *kn)
 
 const struct filter evfilt_vnode = {
     EVFILT_VNODE,
-    NULL,
-    NULL,
+    evfilt_vnode_init,
+    evfilt_vnode_destroy,
     evfilt_vnode_copyout,
     evfilt_vnode_knote_create,
     evfilt_vnode_knote_modify,

@@ -64,6 +64,39 @@ extern long int syscall (long int __sysno, ...);
  */
 #undef FILTER_PLATFORM_SPECIFIC 
 
+struct knote;
+TAILQ_HEAD(linux_vnode_list, knote);
+
+/*
+ * Additional members of struct filter. EVFILT_VNODE uses one inotify
+ * instance for all its knotes (see vnode.c).
+ */
+#define FILTER_PLATFORM_SPECIFIC \
+    int kf_inotifyfd; \
+    int kf_vnode_wakefd;    /* raised while kf_vnode_pending is not empty */ \
+    struct linux_vnode_list kf_vnode_watching; \
+    struct linux_vnode_list kf_vnode_pending
+
+/* The epoll data of the descriptors of a filter, rather than of a knote */
+#define LINUX_EPOLL_FILTER_TAG ((uintptr_t) 1)
+
+struct linux_vnode_state {
+    int wd;                     /* watch descriptor, -1 when not watching */
+    uint32_t mask;              /* events of the vnode not yet copied out */
+    uint32_t moved_cookie;      /* ...of the rename in moved_dir */
+    unsigned char entries;      /* an entry of the directory changed */
+    unsigned char subdirs;      /* a subdirectory was added or removed */
+    unsigned char moved_dir;    /* a subdirectory was renamed from this directory */
+    unsigned char queued;       /* in kf_vnode_pending */
+    TAILQ_ENTRY(knote) watching;
+    TAILQ_ENTRY(knote) pending;
+};
+
+void linux_vnode_collect(struct filter *filt);
+struct knote *linux_vnode_next_pending(struct filter *filt);
+void linux_vnode_update_wake(struct filter *filt);
+void linux_vnode_atfork(struct filter *filt);
+
 struct linux_machport_event;
 
 /* EVFILT_MACHPORT state of a knote (see machport.c) */
@@ -100,6 +133,7 @@ struct linux_machport_state {
         int kn_dupfd; \
     } kdata; \
     int kn_sigeventfd; /* EVFILT_SIGNAL: counts signals taken by a handler */ \
+    struct linux_vnode_state kn_vn; \
     struct linux_machport_state kn_mp
 
 /*

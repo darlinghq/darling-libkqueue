@@ -164,7 +164,7 @@ knote_free_all_atfork(struct filter *filt)
                    filt->kf_id == EVFILT_SIGNAL ||
                    filt->kf_id == EVFILT_VNODE) {
             /* kdata is one union shared by every filter above (eventfd,
-             * dupfd, signalfd, inotifyfd). Only created knotes are in the
+             * dupfd, signalfd; EVFILT_VNODE has no descriptor per knote). Only created knotes are in the
              * tree, and every create/delete path leaves a valid fd or -1,
              * so descriptor 0 is a real descriptor to close. */
             if (kn->kdata.kn_dupfd >= 0) {
@@ -179,6 +179,10 @@ knote_free_all_atfork(struct filter *filt)
         }
         free(kn);
     }
+#if defined(__linux__)
+    if (filt->kf_id == EVFILT_VNODE)
+        linux_vnode_atfork(filt);
+#endif
     pthread_rwlock_init(&filt->kf_knote_mtx, NULL);
 }
 
