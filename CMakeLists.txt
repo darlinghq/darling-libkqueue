@@ -74,6 +74,7 @@ else()
 		src/linux/user.c
 		src/linux/vnode.c
 		src/linux/write.c
+		src/linux/sock.c
 		src/linux/read.c
 		src/linux/proc.c
 		src/linux/machport.c

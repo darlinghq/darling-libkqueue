@@ -134,6 +134,8 @@ struct linux_machport_state {
     } kdata; \
     int kn_sigeventfd; /* EVFILT_SIGNAL: counts signals taken by a handler */ \
     struct linux_vnode_state kn_vn; \
+    uint32_t kn_sock_delivered; /* EVFILT_SOCK: state conditions already delivered */ \
+    int kn_sock_was_connected; /* EVFILT_SOCK: a connection was seen */ \
     struct linux_machport_state kn_mp
 
 /*
