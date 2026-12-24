@@ -105,7 +105,8 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
     dst->data = write_space_avail(dst->ident);
 
     if (src->kn_flags & KNFL_SOCKET) {
-        if (!(dst->flags & EV_EOF) && _socket_write_closed_4libkqueue(src->kdata.kn_dupfd))
+        /* a pending socket error would be consumed by looking */
+        if (!(dst->flags & EV_EOF) && !(ev->events & EPOLLERR) && _socket_write_closed_4libkqueue(src->kdata.kn_dupfd))
             dst->flags |= EV_EOF;
     } else if ((ev->events & EPOLLERR) && fstat(dst->ident, &sb) == 0 && S_ISFIFO(sb.st_mode)) {
         /* the pipe's last reader is gone */
