@@ -87,6 +87,7 @@ int
 evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 {
     struct epoll_event * const ev = (struct epoll_event *) ptr;
+    struct stat sb;
 
     epoll_event_dump(ev);
     kevent_int_to_64(&src->kev, dst);
@@ -99,9 +100,19 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 #endif
     if (ev->events & EPOLLERR)
         dst->fflags = 1; /* FIXME: Return the actual socket error */
-          
+
     /* On return, data contains the space remaining in the write buffer. */
     dst->data = write_space_avail(dst->ident);
+
+    if (src->kn_flags & KNFL_SOCKET) {
+        if (!(dst->flags & EV_EOF) && _socket_write_closed_4libkqueue(src->kdata.kn_dupfd))
+            dst->flags |= EV_EOF;
+    } else if ((ev->events & EPOLLERR) && fstat(dst->ident, &sb) == 0 && S_ISFIFO(sb.st_mode)) {
+        /* the pipe's last reader is gone */
+        dst->flags |= EV_EOF;
+        dst->fflags = 0;
+        dst->data = 0;
+    }
 
     return (0);
 }
