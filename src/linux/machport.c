@@ -463,7 +463,6 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
     struct epoll_event * const ev = (struct epoll_event *) ptr;
     struct linux_machport_event *pending;
 
-    epoll_event_dump(ev);
     kevent_int_to_64(&kn->kev, dst);
 
     if (!mp_has_work(kn) && kn->kdata.kn_dupfd >= 0) {
