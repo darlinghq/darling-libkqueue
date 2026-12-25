@@ -365,11 +365,12 @@ kqueue_dup(int oldfd, int newfd)
 #endif
 }
 
-/* This thread holds the kqueues for a fork: libSystem takes them before it takes the locks of the allocator and the
+/* The thread that holds the kqueues for a fork: libSystem takes them before it takes the locks of the allocator and the
  * C library, and fork() itself (libsystem_kernel) takes them again. A thread inside a kqueue may allocate or format,
  * so the kqueues have to be taken before those locks. The first postfork releases them: fork() does that as soon as
- * the process is copied, and the thread does not wait for a kqueue again before it has released the other locks. */
-static __thread bool fork_holds;
+ * the process is copied, and the thread does not wait for a kqueue again before it has released the other locks.
+ * Not a __thread variable: the first use of one allocates, and fork() may run with the allocator's locks held. */
+static pthread_t fork_holder;
 
 /* Holds every kqueue still across a fork, so that the child does not inherit
  * a list or tree that another thread was changing. A thread inside a kqueue may
@@ -378,12 +379,13 @@ void VISIBLE kqueue_prefork(void)
 {
     struct kqueue *kq;
 
-    if (fork_holds)
+    /* Only this thread ever stores its own handle here, so reading it unlocked is enough. */
+    if (pthread_equal(fork_holder, pthread_self()))
         return;
-    fork_holds = true;
     pthread_mutex_lock(&kq_mtx);
     LIST_FOREACH(kq, &kq_live_list, kq_live)
         kqueue_lock(kq);
+    fork_holder = pthread_self();
 }
 
 /* Must run in the child before it closes any descriptor: closing one takes
@@ -392,9 +394,9 @@ void VISIBLE kqueue_postfork(bool child)
 {
     struct kqueue *kq;
 
-    if (!fork_holds)
+    if (!pthread_equal(fork_holder, pthread_self()))
         return;
-    fork_holds = false;
+    fork_holder = 0;
 
     LIST_FOREACH(kq, &kq_live_list, kq_live) {
         if (child)
