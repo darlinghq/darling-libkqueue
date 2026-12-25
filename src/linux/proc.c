@@ -70,7 +70,6 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	};
 	struct cmsghdr* reply_cmsg;
 
-	epoll_event_dump(ev);
 	kevent_int_to_64(&src->kev, dst);
 
 	if (src->data.events & EPOLLOUT)
