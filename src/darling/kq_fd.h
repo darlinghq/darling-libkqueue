@@ -7,14 +7,15 @@
 #ifndef KQ_FD_H
 #define KQ_FD_H
 
-#include <darling/emulation/common/internal_fd.h>
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 
 /* Moves `fd` into the internal range (see darling_internal_fd); a negative `fd` is returned as it is, and a
- * descriptor that cannot be moved stays where it is. */
+ * descriptor that cannot be moved stays where it is. x86Sim: through libsystem_kernel's export, so that
+ * libkqueue_sim.dylib links too. */
 static inline int
 kq_internal_fd(int fd)
 {
-    return (darling_internal_fd(fd));
+    return (_internal_fd_4libkqueue(fd));
 }
 
 #endif

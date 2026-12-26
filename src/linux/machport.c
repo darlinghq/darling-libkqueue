@@ -358,6 +358,37 @@ mp_uses_data_area(uint32_t fflags, uint64_t buffer_size)
     return (fflags & MACH_RCV_MSG) != 0 && buffer_size == 0;
 }
 
+/*
+ * x86Sim (x86sim#765): stops the server from receiving into the knote's buffer and takes the events it processed
+ * until then. The buffer holds one message: the server may receive into it only while no event that has its
+ * message there waits to be returned, and while no thread reads one into it (mp_read).
+ */
+static void
+mp_quiesce(struct knote *kn)
+{
+    __atomic_store_n(&kn->kn_mp.armed, 0, __ATOMIC_SEQ_CST);
+    if (kn->kdata.kn_dupfd >= 0)
+        mp_collect(kn);
+    mp_check_wanted(kn);
+}
+
+/*
+ * Whether an event that has not been returned yet took a message: its message is in the buffer the server receives
+ * the knote's messages into (the knote's own one, or the one the caller registered in ext[0] / ext[1]), and the next
+ * message would go there too.
+ */
+static int
+mp_buffer_busy(const struct knote *kn)
+{
+    const struct linux_machport_event *ev;
+
+    for (ev = kn->kn_mp.pending; ev != NULL; ev = ev->next) {
+        if (ev->consumed)
+            return (1);
+    }
+    return (0);
+}
+
 static void
 mp_arm(struct knote *kn)
 {
@@ -368,6 +399,20 @@ mp_arm(struct knote *kn)
 
     /* The receiver's remaining data area is only known at copyout. */
     if (waiter != NULL && !mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1])) {
+        /*
+         * x86Sim (x86sim#765): a new `armed` value lets the server receive the knote's next message into the
+         * knote's buffer (or the caller's, ext[0]) at once. An event it processed under the current value may not
+         * be collected or returned yet (a thread that stops waiting arms the knote for the others before it copies
+         * its event out; a thread that starts waiting arms it while another is about to collect one), and its
+         * message, in that buffer, was replaced: the event then described the next message, which was handled
+         * twice, and its own message never (metalhostd's libdispatch dropped a voucher reference twice and trapped
+         * later). On XNU each receiving thread gets the message in its own data area. So stop the server first,
+         * take what it processed, and leave the knote disarmed while such an event is pending: the next wait or
+         * enable arms it, and an event meanwhile is read at copyout as when no thread waits (see mp_quiesce).
+         */
+        mp_quiesce(kn);
+        if (mp_buffer_busy(kn))
+            return;
         if (++kn->kn_mp.arming == 0)
             kn->kn_mp.arming = 1;
         __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
@@ -484,6 +529,13 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
             return (-1);
         }
     }
+
+    /*
+     * x86Sim (x86sim#765): the event returned here has its message in the knote's buffer (one the server
+     * processed, or one mp_read receives there now): the server must not receive another one into it meanwhile,
+     * for a thread the knote is armed for. The next wait or enable arms the knote again.
+     */
+    mp_quiesce(kn);
 
     if ((pending = mp_pop_event(kn)) != NULL) {
         /*
@@ -823,9 +875,8 @@ linux_machport_wait_exit(struct kqueue *kq, int nready, int nevents)
         return (nready);
 
     /*
-     * The event this thread returns may have its message in the knote's receive buffer. If other
-     * threads still wait, the knote is armed anew for one of them (and a message received for them
-     * may replace that one, as it would if the knote were processed on their behalf on macOS).
+     * If other threads still wait, the knote is armed anew for one of them, unless the event this
+     * thread returns has its message in the knote's receive buffer (see mp_arm).
      */
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
         if (LIST_EMPTY(&kq->kq_mp_waiters))
@@ -892,6 +943,26 @@ linux_machport_deliverable(struct knote *kn)
         && (kn->kn_mp.flags & MP_LISTED) && kn->kn_mp.pending != NULL;
 }
 
+/*
+ * x86Sim (x86sim#375): the last event of a deleted knote carries its message in the knote's receive buffer (ext[0]),
+ * but the knote, and the buffer with it, was freed at the end of the kevent call that copied the event out. Whoever
+ * got the event read the message later (a workloop thread, kevent_qos.c): chronod crashed reading a header from a
+ * buffer libmalloc had unmapped. On XNU the message is in the receiving thread's own data area. Such buffers are kept
+ * here until MP_RETIRED later ones have come; the receiver is long done with the message by then.
+ */
+#define MP_RETIRED 64
+static void *mp_retired[MP_RETIRED];
+static unsigned int mp_retired_next;
+
+static void
+mp_retire_buffer(struct knote *kn)
+{
+    unsigned int i = __atomic_fetch_add(&mp_retired_next, 1, __ATOMIC_RELAXED) % MP_RETIRED;
+
+    free(__atomic_exchange_n(&mp_retired[i], kn->kn_extra_buffer, __ATOMIC_ACQ_REL));
+    kn->kn_extra_buffer = NULL;
+}
+
 void
 linux_machport_delivered(struct knote *kn)
 {
@@ -902,6 +973,7 @@ linux_machport_delivered(struct knote *kn)
         return;
     }
     mp_unlist(kn);
+    mp_retire_buffer(kn);
     knote_release(kn);
 }
 
