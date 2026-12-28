@@ -186,7 +186,16 @@ signalfd_create(int epfd, void *ptr, int signum)
         goto errout;
     }
 
+#ifdef DARLING
+    {
+        /* Signals already pending were sent before this registration; older ones still get them. */
+        int pending = signalfd_reset(sigfd);
+        if (pending > 0)
+            _signal_taken_4libkqueue(signum, -1, pending);
+    }
+#else
     signalfd_reset(sigfd);
+#endif
 
     if (signalfd_add(epfd, sigfd, ptr) < 0)
         goto errout;
@@ -207,6 +216,13 @@ evfilt_signal_copyout(struct kevent64_s *dst, struct knote *src, void *x UNUSED)
 
     count = signalfd_reset(src->kdata.kn_signalfd);
 #ifdef DARLING
+    /*
+     * A signal which every thread blocks stays pending, and reading it from
+     * one signalfd takes it from the others. Each kqueue which watches the
+     * signal reports it, so pass the count on.
+     */
+    if (count > 0)
+        _signal_taken_4libkqueue(src->kev.ident, src->kn_sigeventfd, count);
     if (src->kn_sigeventfd >= 0)
         count += sigeventfd_reset(src->kn_sigeventfd);
 #endif
