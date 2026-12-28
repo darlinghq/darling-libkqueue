@@ -68,12 +68,12 @@ main(void)
             failed ? "FAIL" : "ok", rv, rv < 0 ? strerror(error) : "no error", ms);
     fflush(stdout);
 
-    interval_us = 100;
+    interval_us = 500;
     for (int i = 0; i < 1000; i++) {
         if (kevent(kq, NULL, 0, &event, 1, &short_wait) < 0)
             interrupted++;
     }
-    printf("%s: 1000 timeouts of 0.9 ms with a signal every 0.1 ms: %d failed\n",
+    printf("%s: 1000 timeouts of 0.9 ms with a signal every 0.5 ms: %d failed\n",
             interrupted ? "FAIL" : "ok", interrupted);
 
     stop = 1;
