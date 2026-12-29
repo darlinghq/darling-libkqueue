@@ -88,12 +88,26 @@ FILE* debug_file();
 #  define dbg_wsalasterror(str)  ;
 # endif
 
+#else /* NDEBUG */
+# define dbg_puts(str)           do {} while (0)
+# define dbg_printf(fmt,...)     do {} while (0)
+# define dbg_perror(str)         do {} while (0)
+# define dbg_lasterror(str)      do {} while (0)
+# define dbg_wsalasterror(str)   do {} while (0)
+# define reset_errno()           do {} while (0)
+#endif
+
 /*
  * Tracing mutexes are a thin wrapper around the pthread_mutex_t 
  * datatype that tracks and reports when a mutex is locked or unlocked.
  * It also allows you to assert that a mutex has (or has not) been locked
  * by calling tracing_mutex_assert().
+ *
+ * Tracking the owner takes a system call for each lock. In Darling every close()
+ * locks every kqueue of the process, so there they are plain mutexes unless
+ * KQUEUE_TRACING_MUTEX is defined.
  */
+#if !defined(NDEBUG) && (!defined(DARLING) || defined(KQUEUE_TRACING_MUTEX))
 
 # define MTX_UNLOCKED    0
 # define MTX_LOCKED      1
@@ -136,13 +150,7 @@ typedef struct {
     dbg_printf("unlocked %s", # x); \
 } while (0)
 
-#else /* NDEBUG */
-# define dbg_puts(str)           do {} while (0)
-# define dbg_printf(fmt,...)     do {} while (0)
-# define dbg_perror(str)         do {} while (0)
-# define dbg_lasterror(str)      do {} while (0)
-# define dbg_wsalasterror(str)   do {} while (0)
-# define reset_errno()           do {} while (0)
+#else
 # define MTX_UNLOCKED                
 # define MTX_LOCKED                 
 # define tracing_mutex_t            pthread_mutex_t
