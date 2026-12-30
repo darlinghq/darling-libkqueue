@@ -139,7 +139,8 @@ map_replace(struct map *m, int idx, void *oldp, void *newp)
 void *
 map_lookup(struct map *m, int idx)
 {
-    if (slowpath(idx < 0 || idx >= (int)m->len))
+    /* no map yet: the process has not opened a kqueue */
+    if (slowpath(m == NULL || idx < 0 || idx >= (int)m->len))
         return (NULL);
 
     return m->data[idx];
