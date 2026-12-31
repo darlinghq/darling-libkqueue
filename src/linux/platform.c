@@ -23,6 +23,7 @@
 
 #ifdef DARLING
 #include "../darling/listenregistry.h"
+#include <darling/emulation/conversion/errno.h>
 #include <sys/param.h>
 #endif
 
@@ -165,27 +166,28 @@ linux_kevent_wait_hires(
         struct kqueue *kq, 
         const struct timespec *timeout)
 {
-    int n;
-#if HAVE_DECL_PPOLL
     struct pollfd fds;
+    int n;
 
     dbg_printf("waiting for events (timeout=%ld sec %ld nsec)",
             timeout->tv_sec, timeout->tv_nsec);
     fds.fd = kqueue_epfd(kq);
     fds.events = POLLIN;
+    fds.revents = 0;
 
-    n = ppoll(&fds, 1, timeout, NULL);
+    /* not pselect(): the descriptor of the kqueue is in the internal range, whose numbers pass FD_SETSIZE */
+#ifdef DARLING
+    {
+        /* Linux writes the time that is left into the timeout */
+        struct timespec left = *timeout;
+        long rv = LINUX_SYSCALL(__NR_ppoll, &fds, 1, &left, NULL, 0);
+
+        n = rv < 0 ? -1 : (int) rv;
+        if (rv < 0)
+            errno = errno_linux_to_bsd((int) -rv);
+    }
 #else
-    int epfd;
-    fd_set fds;
-
-    dbg_printf("waiting for events (timeout=%ld sec %ld nsec)",
-            timeout->tv_sec, timeout->tv_nsec);
-
-    epfd = kqueue_epfd(kq);
-    FD_ZERO(&fds);
-    FD_SET(epfd, &fds);
-    n = pselect(epfd + 1, &fds, NULL , NULL, timeout, NULL);
+    n = ppoll(&fds, 1, timeout, NULL);
 #endif
 
     if (n < 0) {
@@ -193,7 +195,7 @@ linux_kevent_wait_hires(
             dbg_puts("signal caught");
             return (0);
         }
-        dbg_perror("ppoll(2) or pselect(2)");
+        dbg_perror("ppoll(2)");
         return (-1);
     }
     return (n);
