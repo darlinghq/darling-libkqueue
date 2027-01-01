@@ -15,6 +15,9 @@
  */
 
 #include <limits.h>
+#ifdef DARLING
+#include <poll.h>
+#endif
 
 #include "private.h"
 
@@ -49,6 +52,7 @@ struct signalfd_siginfo
 };
 #endif
 
+#ifndef DARLING
 /* Discards the pending signals and returns how many there were. */
 static int
 signalfd_reset(int sigfd)
@@ -71,13 +75,14 @@ signalfd_reset(int sigfd)
         abort();
     }
 }
-
-#ifdef DARLING
+#else
 /*
  * A signal filter records every attempt to deliver the signal to the
- * process, whatever its disposition. The signalfd only sees a signal that
- * stays pending because every thread blocks it; one that a thread takes
- * (even to ignore it) is counted on this eventfd instead.
+ * process, whatever its disposition, and only observes it: the signal is
+ * delivered, or stays pending, as without the filter. A signal that a thread
+ * takes (even to ignore it) is counted on this eventfd. One that stays
+ * pending because every thread blocks it is seen on the signalfd, which is
+ * never read, because that would take the signal from the process.
  */
 static int
 sigeventfd_create(int epfd, void *ptr, int signum)
@@ -136,6 +141,14 @@ sigeventfd_reset(int evfd)
         return (0);
     return (count > INT_MAX) ? INT_MAX : (int) count;
 }
+
+static bool
+signalfd_pending(int sigfd)
+{
+    struct pollfd pfd = { .fd = sigfd, .events = POLLIN };
+
+    return (poll(&pfd, 1, 0) > 0);
+}
 #endif
 
 static int
@@ -147,6 +160,10 @@ signalfd_add(int epfd, int sigfd, void *ptr)
     /* Add the signalfd to the kqueue's epoll descriptor set */
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
+#ifdef DARLING
+    /* It stays readable while the signal is pending: only wake up when one arrives. */
+    ev.events |= EPOLLET;
+#endif
     ev.data.ptr = ptr;
     rv = epoll_ctl(epfd, EPOLL_CTL_ADD, sigfd, &ev);
     if (rv < 0) {
@@ -180,20 +197,13 @@ signalfd_create(int epfd, void *ptr, int signum)
     }
     fcntl(sigfd, F_SETFD, FD_CLOEXEC);
 
+#ifndef DARLING
     /* Block the signal handler from being invoked */
     if (sigprocmask(SIG_BLOCK, &sigmask, NULL) < 0) {
         dbg_perror("sigprocmask(2)");
         goto errout;
     }
 
-#ifdef DARLING
-    {
-        /* Signals already pending were sent before this registration; older ones still get them. */
-        int pending = signalfd_reset(sigfd);
-        if (pending > 0)
-            _signal_taken_4libkqueue(signum, -1, pending);
-    }
-#else
     signalfd_reset(sigfd);
 #endif
 
@@ -214,22 +224,27 @@ evfilt_signal_copyout(struct kevent64_s *dst, struct knote *src, void *x UNUSED)
 {
     int count;
 
-    count = signalfd_reset(src->kdata.kn_signalfd);
 #ifdef DARLING
-    /*
-     * A signal which every thread blocks stays pending, and reading it from
-     * one signalfd takes it from the others. Each kqueue which watches the
-     * signal reports it, so pass the count on.
-     */
-    if (count > 0)
-        _signal_taken_4libkqueue(src->kev.ident, src->kn_sigeventfd, count);
-    if (src->kn_sigeventfd >= 0)
-        count += sigeventfd_reset(src->kn_sigeventfd);
+    count = sigeventfd_reset(src->kn_sigeventfd);
+    /* Without a signal that was reported while it was pending, the count is complete. */
+    if (count == 0 || src->kn_sigreported) {
+        if (count > 0) {
+            /* This is the one that was reported. */
+            count--;
+            src->kn_sigreported = false;
+        }
+        if (!src->kn_sigreported && signalfd_pending(src->kdata.kn_signalfd)) {
+            count++;
+            src->kn_sigreported = true;
+        }
+    }
+#else
+    count = signalfd_reset(src->kdata.kn_signalfd);
 #endif
 
     kevent_int_to_64(&src->kev, dst);
     if (count == 0) {
-        /* Both descriptors were ready and the other one took the count. */
+        /* Nothing new: every signal was counted before. */
         dst->filter = EVFILT_DROP;
         return (0);
     }
@@ -257,6 +272,8 @@ evfilt_signal_knote_create(struct filter *filt, struct knote *kn)
             kn->kdata.kn_signalfd = -1;
             return (-1);
         }
+        /* The filter does not report a signal that was pending before it. */
+        kn->kn_sigreported = signalfd_pending(fd);
 #endif
         return (0);
     } else {
