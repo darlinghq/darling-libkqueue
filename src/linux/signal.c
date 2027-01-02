@@ -52,7 +52,6 @@ struct signalfd_siginfo
 };
 #endif
 
-#ifndef DARLING
 /* Discards the pending signals and returns how many there were. */
 static int
 signalfd_reset(int sigfd)
@@ -75,14 +74,32 @@ signalfd_reset(int sigfd)
         abort();
     }
 }
-#else
+
+#ifdef DARLING
+/* The syscall, which is all that libsystem_kernel has of sigaction(). */
+extern int __sigaction(int signum, const void *act, struct sigaction *old);
+
+/*
+ * macOS discards an ignored signal also while every thread blocks it, so the
+ * filter takes such a signal from the pending set. Linux would keep it there
+ * and merge later ones into it, and they would not be counted.
+ */
+static bool
+signal_ignored(int signum)
+{
+    struct sigaction old;
+
+    return (__sigaction(signum, NULL, &old) == 0 && old.sa_handler == SIG_IGN);
+}
+
 /*
  * A signal filter records every attempt to deliver the signal to the
  * process, whatever its disposition, and only observes it: the signal is
  * delivered, or stays pending, as without the filter. A signal that a thread
  * takes (even to ignore it) is counted on this eventfd. One that stays
  * pending because every thread blocks it is seen on the signalfd, which is
- * never read, because that would take the signal from the process.
+ * only read for an ignored signal: otherwise that would take the signal from
+ * the process.
  */
 static int
 sigeventfd_create(int epfd, void *ptr, int signum)
@@ -226,8 +243,17 @@ evfilt_signal_copyout(struct kevent64_s *dst, struct knote *src, void *x UNUSED)
 
 #ifdef DARLING
     count = sigeventfd_reset(src->kn_sigeventfd);
+    if (signal_ignored(src->kev.ident)) {
+        int pending = signalfd_reset(src->kdata.kn_signalfd);
+
+        /* The other kqueues which watch the signal no longer see it. */
+        if (pending > 0)
+            _signal_taken_4libkqueue(src->kev.ident, src->kn_sigeventfd, pending);
+        count += pending;
+        src->kn_sigreported = false;
+    }
     /* Without a signal that was reported while it was pending, the count is complete. */
-    if (count == 0 || src->kn_sigreported) {
+    else if (count == 0 || src->kn_sigreported) {
         if (count > 0) {
             /* This is the one that was reported. */
             count--;
@@ -273,7 +299,15 @@ evfilt_signal_knote_create(struct filter *filt, struct knote *kn)
             return (-1);
         }
         /* The filter does not report a signal that was pending before it. */
-        kn->kn_sigreported = signalfd_pending(fd);
+        if (signal_ignored(kn->kev.ident)) {
+            int pending = signalfd_reset(fd);
+
+            if (pending > 0)
+                _signal_taken_4libkqueue(kn->kev.ident, -1, pending);
+            kn->kn_sigreported = false;
+        } else {
+            kn->kn_sigreported = signalfd_pending(fd);
+        }
 #endif
         return (0);
     } else {

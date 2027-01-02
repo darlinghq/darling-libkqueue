@@ -262,6 +262,29 @@ test_blocked(void)
     close(kq);
 }
 
+/* macOS discards an ignored signal, blocked or not, and counts each one. */
+static void
+test_blocked_ignored(void)
+{
+    int kq, other, counts = 0, pending = 0;
+
+    signal(SIGUSR2, SIG_IGN);
+    kq = new_filter(SIGUSR2);
+    other = new_filter(SIGUSR2);
+    mask(SIG_BLOCK, SIGUSR2);
+    for (int i = 0; i < 5; i++) {
+        kill(getpid(), SIGUSR2);
+        counts += counted(kq) == 1;
+        pending += is_pending(SIGUSR2);
+    }
+    CHECK(counts == 5 && pending == 0, "blocked and ignored: %d of 5 counted, pending %d times", counts, pending);
+    counts = counted(other);
+    CHECK(counts == 5, "another kqueue asked only now: counted %d of 5", counts);
+    mask(SIG_UNBLOCK, SIGUSR2);
+    close(kq);
+    close(other);
+}
+
 static void
 test_disabled(void)
 {
@@ -369,6 +392,7 @@ main(int argc, char **argv)
     test_mask(argv[0]);
     test_delivery();
     test_blocked();
+    test_blocked_ignored();
     test_disabled();
     test_changing_filters();
 
